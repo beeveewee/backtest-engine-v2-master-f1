@@ -1,0 +1,368 @@
+// This Pine Script™ strategy is subject to the terms of the Mozilla Public License 2.0
+// © Elliott Wave Approximation Strategy
+// @version=5
+strategy("Elliott Wave Approximation Strategy", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=10, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Swing Detection
+swingLen       = input.int(5, "Swing Pivot Length", minval=2, maxval=20, group="Swing Detection")
+minWaveSize    = input.float(1.0, "Min Wave Size (%)", minval=0.1, step=0.1, group="Swing Detection")
+
+// Fibonacci Ratios for Wave Validation
+w2_min_ret     = input.float(0.382, "Wave 2 Min Retracement", minval=0.2, maxval=0.9, step=0.01, group="Fibonacci Rules")
+w2_max_ret     = input.float(0.886, "Wave 2 Max Retracement", minval=0.5, maxval=0.99, step=0.01, group="Fibonacci Rules")
+w3_min_ext     = input.float(1.0, "Wave 3 Min Extension of W1", minval=0.5, maxval=3.0, step=0.1, group="Fibonacci Rules")
+w4_min_ret     = input.float(0.236, "Wave 4 Min Retracement of W3", minval=0.1, maxval=0.6, step=0.01, group="Fibonacci Rules")
+w4_max_ret     = input.float(0.618, "Wave 4 Max Retracement of W3", minval=0.3, maxval=0.9, step=0.01, group="Fibonacci Rules")
+w5_min_ext     = input.float(0.618, "Wave 5 Min Extension of W1", minval=0.3, maxval=2.0, step=0.1, group="Fibonacci Rules")
+
+// Momentum Confirmation
+useRSI         = input.bool(true, "Use RSI Confirmation", group="Momentum Filters")
+rsiLen         = input.int(14, "RSI Length", minval=5, maxval=30, group="Momentum Filters")
+rsiOB          = input.int(70, "RSI Overbought", minval=60, maxval=90, group="Momentum Filters")
+rsiOS          = input.int(30, "RSI Oversold", minval=10, maxval=40, group="Momentum Filters")
+useMACD        = input.bool(true, "Use MACD Confirmation", group="Momentum Filters")
+macdFast       = input.int(12, "MACD Fast", minval=5, maxval=30, group="Momentum Filters")
+macdSlow       = input.int(26, "MACD Slow", minval=15, maxval=50, group="Momentum Filters")
+macdSig        = input.int(9, "MACD Signal", minval=3, maxval=20, group="Momentum Filters")
+
+// Trend Filter
+useTrendFilter = input.bool(true, "Use Trend Filter (EMA)", group="Trend Filter")
+trendEmaLen    = input.int(200, "Trend EMA Length", minval=50, maxval=500, group="Trend Filter")
+
+// Risk Management
+useATRStop     = input.bool(true, "Use ATR-Based Stops", group="Risk Management")
+atrLen         = input.int(14, "ATR Length", minval=5, maxval=30, group="Risk Management")
+atrMult        = input.float(2.0, "ATR Stop Multiplier", minval=0.5, maxval=5.0, step=0.1, group="Risk Management")
+tpRatio        = input.float(2.0, "Take Profit R:R Ratio", minval=1.0, maxval=5.0, step=0.1, group="Risk Management")
+useTrailing     = input.bool(true, "Use Trailing Stop", group="Risk Management")
+trailATRMult   = input.float(1.5, "Trailing Stop ATR Multiplier", minval=0.5, maxval=4.0, step=0.1, group="Risk Management")
+
+// Time Filter
+useTimeFilter  = input.bool(false, "Use Session Time Filter", group="Time Filter")
+sessionStart   = input.int(930, "Session Start (HHMM)", group="Time Filter")
+sessionEnd     = input.int(1600, "Session End (HHMM)", group="Time Filter")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// CALCULATIONS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// --- Indicators ---
+rsiVal         = ta.rsi(close, rsiLen)
+[macdLine, signalLine, histLine] = ta.macd(close, macdFast, macdSlow, macdSig)
+trendEma       = ta.ema(close, trendEmaLen)
+atrVal         = ta.atr(atrLen)
+
+// --- Swing High/Low Detection ---
+swingHigh      = ta.pivothigh(high, swingLen, swingLen)
+swingLow       = ta.pivotlow(low, swingLen, swingLen)
+
+// --- Store recent swing points ---
+var float[] swingHighPrices = array.new_float(0)
+var int[]   swingHighBars   = array.new_int(0)
+var float[] swingLowPrices  = array.new_float(0)
+var int[]   swingLowBars    = array.new_int(0)
+
+maxSwings = 10
+
+if not na(swingHigh)
+    array.unshift(swingHighPrices, swingHigh)
+    array.unshift(swingHighBars, bar_index - swingLen)
+    if array.size(swingHighPrices) > maxSwings
+        array.pop(swingHighPrices)
+        array.pop(swingHighBars)
+
+if not na(swingLow)
+    array.unshift(swingLowPrices, swingLow)
+    array.unshift(swingLowBars, bar_index - swingLen)
+    if array.size(swingLowPrices) > maxSwings
+        array.pop(swingLowPrices)
+        array.pop(swingLowBars)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ELLIOTT WAVE PATTERN DETECTION (Bullish - Waves 1-2-3-4 complete, enter on Wave 5)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// We need at least 4 swing lows and 3 swing highs for bullish pattern
+// Bullish impulse: Low(0) -> High(1) -> Low(2) -> High(3) -> Low(4) -> expecting High(5)
+// Mapped to:       Wave0    Wave1end   Wave2end   Wave3end   Wave4end   Wave5 target
+
+var bool bullishWaveDetected = false
+var bool bearishWaveDetected = false
+var float entryPrice = na
+var float stopPrice = na
+var float targetPrice = na
+var int waveDetectedBar = 0
+
+// --- Bullish Wave Detection ---
+bullishPattern = false
+bearishPattern = false
+
+if array.size(swingLowPrices) >= 3 and array.size(swingHighPrices) >= 2
+    // Try to identify a bullish 5-wave impulse setting up
+    // We look for: swing low (W0 start) < swing high (W1 end) > swing low (W2 end) < swing high (W3 end) > swing low (W4 end)
+
+    // Get recent alternating swings for bullish pattern
+    // Most recent swing low = potential Wave 4 end
+    float w4_low  = array.get(swingLowPrices, 0)
+    int   w4_bar  = array.get(swingLowBars, 0)
+
+    // Find swing high before w4 = Wave 3 end
+    float w3_high = na
+    int   w3_bar  = 0
+    if array.size(swingHighPrices) >= 1
+        for i = 0 to array.size(swingHighPrices) - 1
+            if array.get(swingHighBars, i) < w4_bar
+                w3_high := array.get(swingHighPrices, i)
+                w3_bar  := array.get(swingHighBars, i)
+                break
+
+    // Find swing low before w3 = Wave 2 end
+    float w2_low = na
+    int   w2_bar = 0
+    if not na(w3_high) and array.size(swingLowPrices) >= 2
+        for i = 0 to array.size(swingLowPrices) - 1
+            if array.get(swingLowBars, i) < w3_bar
+                w2_low := array.get(swingLowPrices, i)
+                w2_bar := array.get(swingLowBars, i)
+                break
+
+    // Find swing high before w2 = Wave 1 end
+    float w1_high = na
+    int   w1_bar  = 0
+    if not na(w2_low) and array.size(swingHighPrices) >= 2
+        for i = 0 to array.size(swingHighPrices) - 1
+            if array.get(swingHighBars, i) < w2_bar
+                w1_high := array.get(swingHighPrices, i)
+                w1_bar  := array.get(swingHighBars, i)
+                break
+
+    // Find swing low before w1 = Wave 0 start
+    float w0_low = na
+    int   w0_bar = 0
+    if not na(w1_high) and array.size(swingLowPrices) >= 3
+        for i = 0 to array.size(swingLowPrices) - 1
+            if array.get(swingLowBars, i) < w1_bar
+                w0_low := array.get(swingLowPrices, i)
+                w0_bar := array.get(swingLowBars, i)
+                break
+
+    // Validate Elliott Wave Rules (Bullish)
+    if not na(w0_low) and not na(w1_high) and not na(w2_low) and not na(w3_high) and not na(w4_low)
+        float wave1_size = w1_high - w0_low
+        float wave2_ret  = (w1_high - w2_low) / wave1_size
+        float wave3_size = w3_high - w2_low
+        float wave3_ext  = wave3_size / wave1_size
+        float wave4_ret  = (w3_high - w4_low) / wave3_size
+
+        // Minimum wave size filter
+        float minSize = close * (minWaveSize / 100)
+        bool sizeOk = wave1_size > minSize
+
+        // Rule 1: Wave 2 retracement within bounds (doesn't retrace 100% of Wave 1)
+        bool rule1 = wave2_ret >= w2_min_ret and wave2_ret <= w2_max_ret
+
+        // Rule 2: Wave 3 is not the shortest (check vs Wave 1; Wave 5 not yet formed)
+        bool rule2 = wave3_ext >= w3_min_ext
+
+        // Rule 3: Wave 4 doesn't overlap Wave 1 price territory
+        bool rule3 = w4_low > w1_high * 0.99  // small tolerance
+
+        // Rule 4: Wave 4 retracement within bounds
+        bool rule4 = wave4_ret >= w4_min_ret and wave4_ret <= w4_max_ret
+
+        // Rule 5: Progressive trend (Wave 3 high > Wave 1 high, Wave 4 low > Wave 2 low)
+        bool rule5 = w3_high > w1_high and w4_low > w2_low and w2_low > w0_low
+
+        // All rules pass
+        if sizeOk and rule1 and rule2 and rule3 and rule4 and rule5
+            // Momentum confirmation
+            bool momentumOk = true
+            if useRSI
+                momentumOk := momentumOk and rsiVal > rsiOS and rsiVal < rsiOB
+            if useMACD
+                momentumOk := momentumOk and (macdLine > signalLine or histLine > histLine[1])
+
+            // Trend filter
+            bool trendOk = true
+            if useTrendFilter
+                trendOk := close > trendEma
+
+            if momentumOk and trendOk
+                bullishPattern := true
+                entryPrice     := close
+                // Wave 5 projection: typically 61.8% to 100% of Wave 1, measured from Wave 4 end
+                float w5_target = w4_low + wave1_size * w5_min_ext
+                targetPrice    := w5_target
+                if useATRStop
+                    stopPrice  := w4_low - atrVal * atrMult
+                else
+                    stopPrice  := w4_low
+
+// ══════════════════════════════════════════════════════════════════════════════
+// BEARISH WAVE DETECTION (mirror of bullish)
+// ══════════════════════════════════════════════════════════════════════════════
+
+if array.size(swingHighPrices) >= 3 and array.size(swingLowPrices) >= 2
+    float w4_high_b = array.get(swingHighPrices, 0)
+    int   w4_bar_b  = array.get(swingHighBars, 0)
+
+    float w3_low_b = na
+    int   w3_bar_b = 0
+    if array.size(swingLowPrices) >= 1
+        for i = 0 to array.size(swingLowPrices) - 1
+            if array.get(swingLowBars, i) < w4_bar_b
+                w3_low_b := array.get(swingLowPrices, i)
+                w3_bar_b := array.get(swingLowBars, i)
+                break
+
+    float w2_high_b = na
+    int   w2_bar_b  = 0
+    if not na(w3_low_b) and array.size(swingHighPrices) >= 2
+        for i = 0 to array.size(swingHighPrices) - 1
+            if array.get(swingHighBars, i) < w3_bar_b
+                w2_high_b := array.get(swingHighPrices, i)
+                w2_bar_b  := array.get(swingHighBars, i)
+                break
+
+    float w1_low_b = na
+    int   w1_bar_b = 0
+    if not na(w2_high_b) and array.size(swingLowPrices) >= 2
+        for i = 0 to array.size(swingLowPrices) - 1
+            if array.get(swingLowBars, i) < w2_bar_b
+                w1_low_b := array.get(swingLowPrices, i)
+                w1_bar_b := array.get(swingLowBars, i)
+                break
+
+    float w0_high_b = na
+    int   w0_bar_b  = 0
+    if not na(w1_low_b) and array.size(swingHighPrices) >= 3
+        for i = 0 to array.size(swingHighPrices) - 1
+            if array.get(swingHighBars, i) < w1_bar_b
+                w0_high_b := array.get(swingHighPrices, i)
+                w0_bar_b  := array.get(swingHighBars, i)
+                break
+
+    if not na(w0_high_b) and not na(w1_low_b) and not na(w2_high_b) and not na(w3_low_b) and not na(w4_high_b)
+        float wave1_size_b = w0_high_b - w1_low_b
+        float wave2_ret_b  = (w2_high_b - w1_low_b) / wave1_size_b
+        float wave3_size_b = w2_high_b - w3_low_b
+        float wave3_ext_b  = wave3_size_b / wave1_size_b
+        float wave4_ret_b  = (w4_high_b - w3_low_b) / wave3_size_b
+
+        float minSize_b = close * (minWaveSize / 100)
+        bool sizeOk_b = wave1_size_b > minSize_b
+
+        bool rule1_b = wave2_ret_b >= w2_min_ret and wave2_ret_b <= w2_max_ret
+        bool rule2_b = wave3_ext_b >= w3_min_ext
+        bool rule3_b = w4_high_b < w1_low_b * 1.01
+        bool rule4_b = wave4_ret_b >= w4_min_ret and wave4_ret_b <= w4_max_ret
+        bool rule5_b = w3_low_b < w1_low_b and w4_high_b < w2_high_b and w2_high_b < w0_high_b
+
+        if sizeOk_b and rule1_b and rule2_b and rule3_b and rule4_b and rule5_b
+            bool momentumOk_b = true
+            if useRSI
+                momentumOk_b := momentumOk_b and rsiVal < rsiOB and rsiVal > rsiOS
+            if useMACD
+                momentumOk_b := momentumOk_b and (macdLine < signalLine or histLine < histLine[1])
+
+            bool trendOk_b = true
+            if useTrendFilter
+                trendOk_b := close < trendEma
+
+            if momentumOk_b and trendOk_b
+                bearishPattern := true
+                entryPrice     := close
+                float w5_target_b = w4_high_b - wave1_size_b * w5_min_ext
+                targetPrice    := w5_target_b
+                if useATRStop
+                    stopPrice  := w4_high_b + atrVal * atrMult
+                else
+                    stopPrice  := w4_high_b
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TIME FILTER
+// ══════════════════════════════════════════════════════════════════════════════
+timeOk = true
+if useTimeFilter
+    currentTime = hour * 100 + minute
+    timeOk := currentTime >= sessionStart and currentTime <= sessionEnd
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ENTRY LOGIC
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Avoid re-entry too quickly
+barsSinceEntry = ta.barssince(strategy.position_size != 0 and strategy.position_size[1] == 0)
+cooldown = barsSinceEntry > swingLen * 2 or na(barsSinceEntry)
+
+if bullishPattern and strategy.position_size == 0 and timeOk and cooldown
+    strategy.entry("Long W5", strategy.long)
+
+    float riskAmount = math.abs(close - stopPrice)
+    float tpPrice = close + riskAmount * tpRatio
+
+    strategy.exit("Long Exit", "Long W5", stop=stopPrice, limit=math.max(tpPrice, targetPrice))
+
+    // Visual
+    label.new(bar_index, low, "EW Long\nW5 Entry", style=label.style_label_up, color=color.new(color.green, 20), textcolor=color.white, size=size.small)
+
+if bearishPattern and strategy.position_size == 0 and timeOk and cooldown
+    strategy.entry("Short W5", strategy.short)
+
+    float riskAmount_s = math.abs(stopPrice - close)
+    float tpPrice_s = close - riskAmount_s * tpRatio
+
+    strategy.exit("Short Exit", "Short W5", stop=stopPrice, limit=math.min(tpPrice_s, targetPrice))
+
+    label.new(bar_index, high, "EW Short\nW5 Entry", style=label.style_label_down, color=color.new(color.red, 20), textcolor=color.white, size=size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TRAILING STOP
+// ══════════════════════════════════════════════════════════════════════════════
+
+if useTrailing and strategy.position_size > 0
+    trailStop = close - atrVal * trailATRMult
+    strategy.exit("Trail Long", "Long W5", trail_price=close, trail_offset=math.round(atrVal * trailATRMult / syminfo.mintick))
+
+if useTrailing and strategy.position_size < 0
+    trailStop_s = close + atrVal * trailATRMult
+    strategy.exit("Trail Short", "Short W5", trail_price=close, trail_offset=math.round(atrVal * trailATRMult / syminfo.mintick))
+
+// ══════════════════════════════════════════════════════════════════════════════
+// VISUAL AIDS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Plot trend EMA
+plot(useTrendFilter ? trendEma : na, "Trend EMA", color=color.new(color.orange, 30), linewidth=2)
+
+// Swing markers
+plotshape(not na(swingHigh), "Swing High", shape.triangledown, location.abovebar, color=color.new(color.red, 60), size=size.tiny)
+plotshape(not na(swingLow), "Swing Low", shape.triangleup, location.belowbar, color=color.new(color.green, 60), size=size.tiny)
+
+// Background color on wave detection
+bgcolor(bullishPattern ? color.new(color.green, 90) : na, title="Bullish Wave Detected")
+bgcolor(bearishPattern ? color.new(color.red, 90) : na, title="Bearish Wave Detected")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// INFO TABLE
+// ══════════════════════════════════════════════════════════════════════════════
+
+var table infoTable = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Elliott Wave Strategy", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 0, "", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 0, 1, "RSI", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 1, str.tostring(rsiVal, "#.#"), text_color=rsiVal > rsiOB ? color.red : rsiVal < rsiOS ? color.green : color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 2, "MACD Hist", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 2, str.tostring(histLine, "#.####"), text_color=histLine > 0 ? color.green : color.red, text_size=size.tiny)
+    table.cell(infoTable, 0, 3, "Trend", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 3, close > trendEma ? "BULLISH" : "BEARISH", text_color=close > trendEma ? color.green : color.red, text_size=size.tiny)
+    table.cell(infoTable, 0, 4, "ATR", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 4, str.tostring(atrVal, "#.####"), text_color=color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 5, "Position", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 5, strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT", text_color=strategy.position_size > 0 ? color.green : strategy.position_size < 0 ? color.red : color.gray, text_size=size.tiny)

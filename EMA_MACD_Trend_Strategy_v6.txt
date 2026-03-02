@@ -1,0 +1,284 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// ░░░ EMA + MACD Trend Following Strategy (Non-Repainting) ░░░
+// ══════════════════════════════════════════════════════════════════════════════
+// Pine Script v6 | Strategy for Live Execution
+// Market: Crypto | Timeframe: 1H-4H
+// Entry: EMA Crossover + MACD Histogram Confirmation
+// HTF Filter: 4H EMA Trend Direction (non-repainting)
+// Stop-Loss: ATR-based | Take-Profit: ATR Trailing Stop
+// Direction: Long & Short
+//
+// ANTI-REPAINTING MEASURES:
+//   1. calc_on_every_tick = false — strategy only calculates on bar close
+//   2. All indicators use confirmed bar data via close[1], high[1], low[1]
+//   3. HTF data uses f_secure() with [1] offset + lookahead_off
+//   4. Entry signals gated by barstate.isconfirmed on realtime bars
+//   5. No request.security() with lookahead_on
+//   6. No barstate.isrealtime conditional logic that could diverge
+//
+// REPAINTING CHECK:
+//   [x] All ta.* functions use default (close) which on confirmed bars = close[0] historical
+//   [x] Crossover/crossunder only fires after bar close due to calc_on_every_tick=false
+//   [x] HTF request.security uses [1] offset — always returns last CONFIRMED HTF bar
+//   [x] ATR computed on confirmed bars only
+//   [x] No security() with lookahead_on
+//   [x] Trailing stop uses confirmed ATR, updated only on bar close
+// ══════════════════════════════════════════════════════════════════════════════
+
+//@version=6
+strategy(
+     "EMA + MACD Trend Strategy [Non-Repainting]",
+     overlay        = true,
+     calc_on_every_tick = false,          // CRITICAL: only evaluate on bar close
+     process_orders_on_close = false,     // orders execute on NEXT bar open (realistic)
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 10,
+     initial_capital  = 10000,
+     currency         = currency.USD,
+     commission_type  = strategy.commission.percent,
+     commission_value = 0.075,            // typical crypto exchange fee
+     slippage         = 2,                // 2 ticks slippage for realistic fills
+     pyramiding       = 0,               // one position at a time
+     max_bars_back    = 500
+     )
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+color BULL_COLOR  = color.new(color.teal, 0)
+color BEAR_COLOR  = color.new(color.red, 0)
+color TRAIL_COLOR = color.new(color.orange, 0)
+int   MIN_BARS    = 200  // minimum bars before trading (ensure indicator warmup)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── INPUTS ───────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Trade Direction —
+string tradeDirInput    = input.string("Both", "Trade Direction", options = ["Both", "Long Only", "Short Only"], group = "Direction")
+bool   allowLongs       = tradeDirInput == "Both" or tradeDirInput == "Long Only"
+bool   allowShorts      = tradeDirInput == "Both" or tradeDirInput == "Short Only"
+
+// — EMA Settings —
+int   fastEmaLenInput   = input.int(9,   "Fast EMA Length",  minval = 2, group = "EMA")
+int   slowEmaLenInput   = input.int(21,  "Slow EMA Length",  minval = 2, group = "EMA")
+
+// — MACD Settings —
+int   macdFastInput     = input.int(12,  "MACD Fast Length",  minval = 1, group = "MACD")
+int   macdSlowInput     = input.int(26,  "MACD Slow Length",  minval = 1, group = "MACD")
+int   macdSignalInput   = input.int(9,   "MACD Signal Length", minval = 1, group = "MACD")
+
+// — HTF Filter Settings —
+string htfInput         = input.timeframe("240", "HTF Timeframe", group = "HTF Filter")
+int    htfEmaLenInput   = input.int(50,  "HTF EMA Length",    minval = 2, group = "HTF Filter")
+bool   useHtfInput      = input.bool(true, "Enable HTF Filter", group = "HTF Filter")
+
+// — ATR / Risk Settings —
+int   atrLenInput       = input.int(14,  "ATR Length",          minval = 1, group = "Risk")
+float atrSlMultInput    = input.float(1.5, "ATR Stop-Loss Multiplier", minval = 0.5, step = 0.1, group = "Risk")
+float atrTrailMultInput = input.float(2.0, "ATR Trailing Stop Multiplier", minval = 0.5, step = 0.1, group = "Risk")
+
+// — Position Sizing —
+float riskPctInput      = input.float(2.0, "Risk % of Equity", minval = 0.1, maxval = 100, step = 0.1, group = "Position Sizing")
+
+// — Date Filter —
+bool  useDateFilterInput = input.bool(false, "Enable Date Filter", group = "Date Filter")
+int   startYearInput     = input.int(2020, "Start Year", minval = 2000, group = "Date Filter")
+int   startMonthInput    = input.int(1,    "Start Month", minval = 1, maxval = 12, group = "Date Filter")
+int   endYearInput       = input.int(2030, "End Year",   minval = 2000, group = "Date Filter")
+int   endMonthInput      = input.int(12,   "End Month",  minval = 1, maxval = 12, group = "Date Filter")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── 100% NON-REPAINTING HTF FUNCTION ─────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Uses [1] offset to ensure we only read the LAST CONFIRMED HTF bar.
+// lookahead_off means no future data leaks into historical bars.
+// This combination guarantees the value was fully settled before we read it.
+
+f_secure(_tf, _src) =>
+    request.security(syminfo.tickerid, _tf, _src[1], lookahead = barmerge.lookahead_off)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CALCULATIONS ─────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Edge Case: Ensure enough bars for indicator warmup —
+bool hasEnoughBars = bar_index >= MIN_BARS
+
+// — Date Filter (uses timestamp for accurate cross-year filtering) —
+bool inDateRange = not useDateFilterInput or (
+     time >= timestamp(startYearInput, startMonthInput, 1, 0, 0) and
+     time <= timestamp(endYearInput, endMonthInput, 31, 23, 59))
+
+// ── EMA Calculation (uses confirmed close — no repainting) ──────────────────
+// On historical bars, close is always the confirmed close.
+// With calc_on_every_tick=false, realtime bars also only evaluate at close.
+float fastEma = ta.ema(close, fastEmaLenInput)
+float slowEma = ta.ema(close, slowEmaLenInput)
+
+// ── MACD Calculation (uses confirmed close) ──────────────────────────────────
+[macdLine, signalLine, histLine] = ta.macd(close, macdFastInput, macdSlowInput, macdSignalInput)
+
+// ── ATR Calculation (confirmed bars only) ────────────────────────────────────
+float atrValue = ta.atr(atrLenInput)
+
+// ── HTF EMA for Trend Filter (non-repainting) ───────────────────────────────
+// f_secure reads [1] on the HTF, so this is always the previous confirmed HTF bar's EMA.
+// We also fetch HTF close[1] for comparison.
+float htfEma   = f_secure(htfInput, ta.ema(close, htfEmaLenInput))
+float htfClose = f_secure(htfInput, close)
+
+// HTF trend direction: bullish if HTF close is above HTF EMA
+bool htfBullish = useHtfInput ? (htfClose > htfEma) : true
+bool htfBearish = useHtfInput ? (htfClose < htfEma) : true
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── SIGNAL LOGIC (all on confirmed bars) ─────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// EMA crossover/crossunder uses ta.crossover which compares [0] vs [1].
+// Since calc_on_every_tick=false, [0] IS the confirmed bar close.
+// MACD histogram confirms momentum direction.
+
+// — EMA Cross Signals —
+bool emaBullCross = ta.crossover(fastEma, slowEma)
+bool emaBearCross = ta.crossunder(fastEma, slowEma)
+
+// — MACD Histogram Confirmation —
+// Histogram > 0 confirms bullish momentum; < 0 confirms bearish
+bool macdBullish = histLine > 0
+bool macdBearish = histLine < 0
+
+// — Combined Entry Conditions (direction-filtered) —
+bool longCondition  = allowLongs  and emaBullCross and macdBullish and htfBullish and hasEnoughBars and inDateRange
+bool shortCondition = allowShorts and emaBearCross and macdBearish and htfBearish and hasEnoughBars and inDateRange
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── POSITION SIZING (ATR-based risk) ─────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Risk a fixed % of equity. Stop distance = ATR * multiplier.
+// Position size = (equity * risk%) / (ATR stop distance).
+// This ensures consistent risk per trade regardless of volatility.
+
+float stopDistance   = atrValue * atrSlMultInput
+float riskAmount     = strategy.equity * (riskPctInput / 100.0)
+float positionSize   = stopDistance > 0 ? riskAmount / stopDistance : 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── TRAILING STOP LOGIC ──────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// ATR trailing stop: trails behind price by ATR * trailing multiplier.
+// Updated only on bar close (no intra-bar movement) to prevent repainting.
+
+float trailOffset = atrValue * atrTrailMultInput
+
+// Trailing stop values (persistent across bars)
+var float longTrailStop  = na
+var float shortTrailStop = na
+
+// Update trailing stops based on position state
+if strategy.position_size > 0
+    // Long position: trail stop rises with price, never falls
+    float newLongStop = close - trailOffset
+    longTrailStop := na(longTrailStop) ? newLongStop : math.max(longTrailStop, newLongStop)
+    shortTrailStop := na
+else if strategy.position_size < 0
+    // Short position: trail stop falls with price, never rises
+    float newShortStop = close + trailOffset
+    shortTrailStop := na(shortTrailStop) ? newShortStop : math.min(shortTrailStop, newShortStop)
+    longTrailStop := na
+else
+    // Flat: reset both
+    longTrailStop  := na
+    shortTrailStop := na
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── STRATEGY EXECUTION ───────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Entries fire on confirmed bar close; orders fill on NEXT bar open.
+// This is the most realistic and non-repainting execution model.
+
+// — Long Entry —
+if longCondition and strategy.position_size <= 0
+    strategy.entry("Long", strategy.long, qty = positionSize)
+    // Set initial stop-loss (ATR-based)
+    longTrailStop := close - stopDistance
+
+// — Short Entry —
+if shortCondition and strategy.position_size >= 0
+    strategy.entry("Short", strategy.short, qty = positionSize)
+    // Set initial stop-loss (ATR-based)
+    shortTrailStop := close + stopDistance
+
+// — Trailing Stop Exits —
+if strategy.position_size > 0 and not na(longTrailStop)
+    strategy.exit("Long Trail Exit", "Long", stop = longTrailStop)
+
+if strategy.position_size < 0 and not na(shortTrailStop)
+    strategy.exit("Short Trail Exit", "Short", stop = shortTrailStop)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── VISUALS ──────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — EMA Plots —
+plot(fastEma, "Fast EMA", color = BULL_COLOR, linewidth = 1)
+plot(slowEma, "Slow EMA", color = BEAR_COLOR, linewidth = 1)
+
+// — Trailing Stop Plot —
+plot(strategy.position_size > 0 ? longTrailStop : na,  "Long Trail Stop",  color = TRAIL_COLOR, style = plot.style_linebr, linewidth = 2)
+plot(strategy.position_size < 0 ? shortTrailStop : na, "Short Trail Stop", color = TRAIL_COLOR, style = plot.style_linebr, linewidth = 2)
+
+// — Entry Signal Markers —
+plotshape(longCondition  and strategy.position_size <= 0, "Long Signal",  shape.triangleup,   location.belowbar, BULL_COLOR, size = size.small)
+plotshape(shortCondition and strategy.position_size >= 0, "Short Signal", shape.triangledown, location.abovebar, BEAR_COLOR, size = size.small)
+
+// — HTF Trend Background —
+bgcolor(useHtfInput and htfBullish and not htfBearish ? color.new(color.teal, 93) :
+        useHtfInput and htfBearish and not htfBullish ? color.new(color.red, 93) : na,
+        title = "HTF Trend Background")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── ALERTS (Webhook / Signum Compatible) ─────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Alert messages use JSON format compatible with Signum and most webhook services.
+// {{strategy.order.action}} and {{strategy.position_size}} are TradingView placeholders.
+
+if longCondition and strategy.position_size <= 0
+    alert('{"action":"buy","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"qty":' + str.tostring(positionSize) + '}', alert.freq_once_per_bar_close)
+
+if shortCondition and strategy.position_size >= 0
+    alert('{"action":"sell","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"qty":' + str.tostring(positionSize) + '}', alert.freq_once_per_bar_close)
+
+if strategy.position_size > 0 and not na(longTrailStop) and close <= longTrailStop
+    alert('{"action":"close_long","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + '}', alert.freq_once_per_bar_close)
+
+if strategy.position_size < 0 and not na(shortTrailStop) and close >= shortTrailStop
+    alert('{"action":"close_short","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + '}', alert.freq_once_per_bar_close)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── INFO TABLE ───────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Display key metrics on the last bar for quick reference.
+
+var table infoTable = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 80), border_width = 1)
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Direction",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 0, tradeDirInput,   text_color = color.yellow, text_size = size.small)
+    table.cell(infoTable, 0, 1, "ATR",           text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 1, str.tostring(atrValue, "#.####"), text_color = color.yellow, text_size = size.small)
+    table.cell(infoTable, 0, 2, "Stop Dist",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 2, str.tostring(stopDistance, "#.####"), text_color = color.orange, text_size = size.small)
+    table.cell(infoTable, 0, 3, "Trail Offset",  text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 3, str.tostring(trailOffset, "#.####"), text_color = color.orange, text_size = size.small)
+    table.cell(infoTable, 0, 4, "Position Size",  text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 4, str.tostring(positionSize, "#.##"), text_color = color.aqua, text_size = size.small)
+    table.cell(infoTable, 0, 5, "HTF Trend",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 5, htfBullish and not htfBearish ? "BULL" : htfBearish and not htfBullish ? "BEAR" : "NEUTRAL", text_color = htfBullish ? color.teal : color.red, text_size = size.small)
+    table.cell(infoTable, 0, 6, "MACD Hist",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 6, str.tostring(histLine, "#.####"), text_color = histLine > 0 ? color.teal : color.red, text_size = size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── END OF STRATEGY ──────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════

@@ -1,0 +1,145 @@
+//@version=6
+//==================================================================================================
+// Altcoin Trend Tanker v1.2 (Donchian Breakout + EMA Exit) — LONG / SHORT / BOTH
+//--------------------------------------------------------------------------------------------------
+// Trend-following system for high-volatility Altcoins on 1D timeframe.
+// Entry: Close-confirmed Donchian breakout (N-day high for longs, N-day low for shorts).
+// Exit:  Close-confirmed EMA trend break + optional ATR disaster stop.
+//
+// PARAMETERS YOU MAY TUNE PER COIN:
+//   donLen      : 15–30
+//   exitEmaLen  : 34–89
+//   atrMult     : 2.5–4.0
+//==================================================================================================
+strategy(
+     title="Altcoin Trend Tanker v1.2",
+     overlay=true,
+     calc_on_every_tick=false,
+     initial_capital=100,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.045,
+     slippage=3,
+     pyramiding=1,
+     process_orders_on_close=true
+)
+
+//==============================
+// Inputs
+//==============================
+donLen     = input.int(20,   "Donchian Length",        minval=2)
+exitEmaLen = input.int(50,   "Exit EMA Length",        minval=2)
+useAtrStop = input.bool(true, "Enable ATR Disaster Stop")
+atrLen     = input.int(14,   "ATR Length",             minval=1)
+atrMult    = input.float(3.0, "ATR Multiplier",        minval=0.1, step=0.1)
+
+grp_dir    = "Direction"
+enableLongs  = input.bool(true,  "Enable Longs",  group=grp_dir)
+enableShorts = input.bool(false, "Enable Shorts", group=grp_dir)
+
+//==============================
+// Core Calculations
+//==============================
+confirmed = barstate.isconfirmed
+donHigh   = ta.highest(high, donLen)
+donLow    = ta.lowest(low, donLen)
+exitEma   = ta.ema(close, exitEmaLen)
+atr       = ta.atr(atrLen)
+
+//==============================
+// Long Logic
+//==============================
+longEntry = confirmed and close > donHigh[1]
+longExit  = confirmed and close < exitEma
+
+if enableLongs
+    // Entry
+    if longEntry and strategy.position_size <= 0
+        // Close any short first
+        if strategy.position_size < 0
+            strategy.close("S", comment="Reverse to Long")
+        strategy.entry("L", strategy.long)
+
+    // EMA Exit
+    if longExit and strategy.position_size > 0
+        strategy.close("L", comment="EMA Exit")
+
+    // ATR Disaster Stop
+    if useAtrStop and strategy.position_size > 0
+        float longAtrStop = strategy.position_avg_price - atrMult * atr
+        strategy.exit("L-ATR", from_entry="L", stop=longAtrStop)
+
+//==============================
+// Short Logic
+//==============================
+shortEntry = confirmed and close < donLow[1]
+shortExit  = confirmed and close > exitEma
+
+if enableShorts
+    // Entry
+    if shortEntry and strategy.position_size >= 0
+        // Close any long first
+        if strategy.position_size > 0
+            strategy.close("L", comment="Reverse to Short")
+        strategy.entry("S", strategy.short)
+
+    // EMA Exit
+    if shortExit and strategy.position_size < 0
+        strategy.close("S", comment="EMA Exit")
+
+    // ATR Disaster Stop
+    if useAtrStop and strategy.position_size < 0
+        float shortAtrStop = strategy.position_avg_price + atrMult * atr
+        strategy.exit("S-ATR", from_entry="S", stop=shortAtrStop)
+
+//==============================
+// Plots
+//==============================
+emaPlot  = plot(exitEma,  "Exit EMA",      color=color.orange, linewidth=2)
+highPlot = plot(donHigh,  "Donchian High", color=color.new(color.green, 60), linewidth=1)
+lowPlot  = plot(donLow,   "Donchian Low",  color=color.new(color.red, 60),   linewidth=1)
+
+// Cloud fill between Donchian bands
+fill(highPlot, lowPlot, color=color.new(color.blue, 92), title="Donchian Channel")
+
+// ATR stop level visualization
+var float plotLongStop  = na
+var float plotShortStop = na
+
+if strategy.position_size > 0 and useAtrStop
+    plotLongStop  := strategy.position_avg_price - atrMult * atr
+    plotShortStop := na
+else if strategy.position_size < 0 and useAtrStop
+    plotShortStop := strategy.position_avg_price + atrMult * atr
+    plotLongStop  := na
+else
+    plotLongStop  := na
+    plotShortStop := na
+
+plot(plotLongStop,  "Long ATR Stop",  color=color.red,    style=plot.style_linebr, linewidth=1)
+plot(plotShortStop, "Short ATR Stop", color=color.green,  style=plot.style_linebr, linewidth=1)
+
+// Entry signal markers
+plotshape(enableLongs  and longEntry  and strategy.position_size <= 0, "Long Signal",  shape.triangleup,   location.belowbar, color.green, size=size.small)
+plotshape(enableShorts and shortEntry and strategy.position_size >= 0, "Short Signal", shape.triangledown, location.abovebar, color.red,   size=size.small)
+
+//==============================
+// Info Table
+//==============================
+if barstate.islast
+    var table infoTbl = table.new(position.top_right, 2, 7, bgcolor=color.new(color.black, 80), border_width=1)
+    table.cell(infoTbl, 0, 0, "Setting",        text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 1, 0, "Value",           text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 1, "Donchian Len",    text_color=color.gray,  text_size=size.small)
+    table.cell(infoTbl, 1, 1, str.tostring(donLen), text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 2, "Exit EMA Len",    text_color=color.gray,  text_size=size.small)
+    table.cell(infoTbl, 1, 2, str.tostring(exitEmaLen), text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 3, "ATR Stop",        text_color=color.gray,  text_size=size.small)
+    table.cell(infoTbl, 1, 3, useAtrStop ? str.tostring(atrMult) + "x" : "OFF", text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 0, 4, "Longs",           text_color=color.gray,  text_size=size.small)
+    table.cell(infoTbl, 1, 4, enableLongs ? "ON" : "OFF", text_color=enableLongs ? color.green : color.red, text_size=size.small)
+    table.cell(infoTbl, 0, 5, "Shorts",          text_color=color.gray,  text_size=size.small)
+    table.cell(infoTbl, 1, 5, enableShorts ? "ON" : "OFF", text_color=enableShorts ? color.green : color.red, text_size=size.small)
+    table.cell(infoTbl, 0, 6, "Version",         text_color=color.gray,  text_size=size.small)
+    table.cell(infoTbl, 1, 6, "v1.2",            text_color=color.yellow, text_size=size.small)

@@ -1,0 +1,370 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © Ichimoku Advanced Strategy — Multi-Confirmation Trend Following
+// Matches Python backtester: strategies/ichimoku_advanced.py
+
+//@version=6
+strategy("Ichimoku Advanced", overlay=true,
+     initial_capital=100, default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+     commission_type=strategy.commission.percent, commission_value=0.045,
+     slippage=3, pyramiding=0, process_orders_on_close=false)
+
+// ═══════════════════════════════════════════════════════════
+// INPUTS
+// ═══════════════════════════════════════════════════════════
+
+// --- Ichimoku Periods ---
+grpIchi = "Ichimoku Periods"
+tenkanPeriod  = input.int(20,  "Tenkan (Conversion)", minval=1, group=grpIchi)
+kijunPeriod   = input.int(60,  "Kijun (Base)",        minval=1, group=grpIchi)
+senkouBPeriod = input.int(120, "Senkou B (Lead B)",   minval=1, group=grpIchi)
+displacement  = input.int(30,  "Displacement",        minval=1, group=grpIchi)
+
+// --- Entry Confirmations ---
+grpEntry = "Entry Confirmations"
+reqTkCross    = input.bool(true,  "TK Cross Required",   group=grpEntry)
+reqPriceCloud = input.bool(true,  "Price vs Cloud",      group=grpEntry)
+reqCloudColor = input.bool(true,  "Cloud Color",         group=grpEntry)
+reqChikou     = input.bool(true,  "Chikou Confirm",      group=grpEntry)
+reqKijunSlope = input.bool(false, "Kijun Slope",         group=grpEntry)
+
+// --- Optional Filters ---
+grpFilter = "Optional Filters"
+useRsiFilter    = input.bool(false, "RSI Filter",           group=grpFilter)
+rsiPeriod       = input.int(14,     "RSI Period", minval=2, group=grpFilter)
+rsiLongThresh   = input.int(50,     "RSI Long >",          group=grpFilter)
+rsiShortThresh  = input.int(50,     "RSI Short <",         group=grpFilter)
+rsiOverbought   = input.int(80,     "RSI Overbought",      group=grpFilter)
+rsiOversold     = input.int(20,     "RSI Oversold",        group=grpFilter)
+useAdxFilter    = input.bool(false, "ADX Filter",           group=grpFilter)
+adxPeriod       = input.int(14,     "ADX Period", minval=2, group=grpFilter)
+adxThreshold    = input.int(20,     "ADX Threshold",        group=grpFilter)
+
+// --- Exit Conditions ---
+grpExit = "Exit Conditions"
+exitOnTkCross    = input.bool(true,  "Exit on TK Cross",     group=grpExit)
+exitOnCloudBreak = input.bool(true,  "Exit on Cloud Break",  group=grpExit)
+exitOnKijunBreak = input.bool(false, "Exit on Kijun Break",  group=grpExit)
+exitOnKumoTwist  = input.bool(false, "Exit on Kumo Twist",   group=grpExit)
+
+// --- Risk Management ---
+grpRisk = "Risk Management"
+useKijunStop = input.bool(true,  "Kijun Trailing Stop",         group=grpRisk)
+useAtrStop   = input.bool(true,  "ATR Safety Stop",              group=grpRisk)
+atrPeriod    = input.int(14,     "ATR Period",    minval=2,      group=grpRisk)
+atrStopMult  = input.float(2.5,  "ATR Stop Mult", step=0.1,     group=grpRisk)
+useAtrTp     = input.bool(false, "ATR Take Profit",              group=grpRisk)
+atrTpMult    = input.float(3.0,  "ATR TP Mult",   step=0.1,     group=grpRisk)
+
+// --- Direction ---
+grpDir = "Direction"
+enableLongs  = input.bool(true, "Enable Longs",  group=grpDir)
+enableShorts = input.bool(true, "Enable Shorts", group=grpDir)
+
+// ═══════════════════════════════════════════════════════════
+// ICHIMOKU CALCULATIONS
+// ═══════════════════════════════════════════════════════════
+
+// Donchian midpoint helper
+donchian(len) =>
+    (ta.highest(high, len) + ta.lowest(low, len)) / 2
+
+tenkan  = donchian(tenkanPeriod)
+kijun   = donchian(kijunPeriod)
+
+// Senkou Span A & B (shifted forward by displacement for plotting)
+senkouA = (tenkan + kijun) / 2
+senkouB = donchian(senkouBPeriod)
+
+// For strategy logic: we compare price against the cloud values shifted BACK
+// (the cloud projected displacement bars ago that price now encounters)
+senkouA_current = senkouA[displacement]
+senkouB_current = senkouB[displacement]
+
+// Chikou Span: current close compared to close from displacement bars ago
+chikouRef = close[displacement]
+
+// Cloud edges at current price
+cloudTop    = math.max(nz(senkouA_current), nz(senkouB_current))
+cloudBottom = math.min(nz(senkouA_current), nz(senkouB_current))
+
+// ═══════════════════════════════════════════════════════════
+// ADDITIONAL INDICATORS
+// ═══════════════════════════════════════════════════════════
+
+rsiVal = ta.rsi(close, rsiPeriod)
+
+// DMI / ADX
+[plusDI, minusDI, adxVal] = ta.dmi(adxPeriod, adxPeriod)
+
+// ATR
+atrVal = ta.atr(atrPeriod)
+
+// ═══════════════════════════════════════════════════════════
+// SIGNAL DETECTION
+// ═══════════════════════════════════════════════════════════
+
+// TK Cross
+tkCrossBull = ta.crossover(tenkan, kijun)
+tkCrossBear = ta.crossunder(tenkan, kijun)
+
+// Price vs Cloud
+priceAboveCloud = close > cloudTop
+priceBelowCloud = close < cloudBottom
+
+// Cloud color (at current bar, using shifted values)
+cloudBullish = nz(senkouA_current) > nz(senkouB_current)
+cloudBearish = nz(senkouA_current) < nz(senkouB_current)
+
+// Chikou confirmation
+chikouBull = not na(chikouRef) and close > chikouRef
+chikouBear = not na(chikouRef) and close < chikouRef
+
+// Kijun slope
+kijunRising  = kijun > kijun[1]
+kijunFalling = kijun < kijun[1]
+
+// Kumo twist
+kumoTwistBull = ta.crossover(senkouA_current, senkouB_current)
+kumoTwistBear = ta.crossunder(senkouA_current, senkouB_current)
+
+// ═══════════════════════════════════════════════════════════
+// ENTRY CONDITIONS (AND logic — all enabled must be true)
+// ═══════════════════════════════════════════════════════════
+
+// --- LONG ---
+longOk = true
+if reqTkCross and not tkCrossBull
+    longOk := false
+if reqPriceCloud and not priceAboveCloud
+    longOk := false
+if reqCloudColor and not cloudBullish
+    longOk := false
+if reqChikou and not chikouBull
+    longOk := false
+if reqKijunSlope and not kijunRising
+    longOk := false
+if useRsiFilter and (rsiVal < rsiLongThresh or rsiVal > rsiOverbought)
+    longOk := false
+if useAdxFilter and adxVal < adxThreshold
+    longOk := false
+
+longEntry = longOk and enableLongs
+
+// --- SHORT ---
+shortOk = true
+if reqTkCross and not tkCrossBear
+    shortOk := false
+if reqPriceCloud and not priceBelowCloud
+    shortOk := false
+if reqCloudColor and not cloudBearish
+    shortOk := false
+if reqChikou and not chikouBear
+    shortOk := false
+if reqKijunSlope and not kijunFalling
+    shortOk := false
+if useRsiFilter and (rsiVal > rsiShortThresh or rsiVal < rsiOversold)
+    shortOk := false
+if useAdxFilter and adxVal < adxThreshold
+    shortOk := false
+
+shortEntry = shortOk and enableShorts
+
+// ═══════════════════════════════════════════════════════════
+// EXIT CONDITIONS (OR logic — any one triggers)
+// ═══════════════════════════════════════════════════════════
+
+// --- LONG EXIT ---
+longExit = false
+if exitOnTkCross and tkCrossBear
+    longExit := true
+if exitOnCloudBreak and close < cloudBottom
+    longExit := true
+if exitOnKijunBreak and close < kijun
+    longExit := true
+if exitOnKumoTwist and kumoTwistBear
+    longExit := true
+
+// --- SHORT EXIT ---
+shortExit = false
+if exitOnTkCross and tkCrossBull
+    shortExit := true
+if exitOnCloudBreak and close > cloudTop
+    shortExit := true
+if exitOnKijunBreak and close > kijun
+    shortExit := true
+if exitOnKumoTwist and kumoTwistBull
+    shortExit := true
+
+// ═══════════════════════════════════════════════════════════
+// STOP LOSS & TAKE PROFIT TRACKING
+// ═══════════════════════════════════════════════════════════
+
+var float entryPrice       = na
+var float highestSinceEntry = na
+var float lowestSinceEntry  = na
+
+if strategy.position_size != 0
+    highestSinceEntry := na(highestSinceEntry) ? high : math.max(highestSinceEntry, high)
+    lowestSinceEntry  := na(lowestSinceEntry)  ? low  : math.min(lowestSinceEntry, low)
+
+// Long stop: max of Kijun and ATR trailing
+float longStopKijun = useKijunStop ? kijun : na
+float longStopAtr   = useAtrStop and not na(highestSinceEntry) ? highestSinceEntry - atrStopMult * atrVal : na
+var float longStop   = na
+
+if strategy.position_size > 0
+    float bestStop = 0.0
+    if useKijunStop
+        bestStop := math.max(bestStop, nz(longStopKijun))
+    if useAtrStop and not na(longStopAtr)
+        bestStop := math.max(bestStop, longStopAtr)
+    longStop := bestStop > 0 ? bestStop : na
+else
+    longStop := na
+
+// Short stop: min of Kijun and ATR trailing
+float shortStopKijun = useKijunStop ? kijun : na
+float shortStopAtr   = useAtrStop and not na(lowestSinceEntry) ? lowestSinceEntry + atrStopMult * atrVal : na
+var float shortStop   = na
+
+if strategy.position_size < 0
+    float bestStop = 99999999.0
+    if useKijunStop
+        bestStop := math.min(bestStop, nz(shortStopKijun, 99999999.0))
+    if useAtrStop and not na(shortStopAtr)
+        bestStop := math.min(bestStop, shortStopAtr)
+    shortStop := bestStop < 99999999.0 ? bestStop : na
+else
+    shortStop := na
+
+// ATR Take Profit
+float longTp  = useAtrTp and not na(entryPrice) ? entryPrice + atrTpMult * atrVal : na
+float shortTp = useAtrTp and not na(entryPrice) ? entryPrice - atrTpMult * atrVal : na
+
+// ═══════════════════════════════════════════════════════════
+// STRATEGY EXECUTION
+// ═══════════════════════════════════════════════════════════
+
+// Long entry
+if longEntry
+    strategy.entry("Long", strategy.long)
+    entryPrice       := close
+    highestSinceEntry := high
+    lowestSinceEntry  := low
+
+// Short entry
+if shortEntry
+    strategy.entry("Short", strategy.short)
+    entryPrice       := close
+    highestSinceEntry := high
+    lowestSinceEntry  := low
+
+// Long exits
+if strategy.position_size > 0
+    if longExit
+        strategy.close("Long", comment="Signal Exit")
+        entryPrice       := na
+        highestSinceEntry := na
+        lowestSinceEntry  := na
+    if not na(longStop)
+        strategy.exit("Long SL", "Long", stop=longStop)
+    if useAtrTp and not na(longTp)
+        strategy.exit("Long TP", "Long", limit=longTp)
+
+// Short exits
+if strategy.position_size < 0
+    if shortExit
+        strategy.close("Short", comment="Signal Exit")
+        entryPrice       := na
+        highestSinceEntry := na
+        lowestSinceEntry  := na
+    if not na(shortStop)
+        strategy.exit("Short SL", "Short", stop=shortStop)
+    if useAtrTp and not na(shortTp)
+        strategy.exit("Short TP", "Short", limit=shortTp)
+
+// Reset tracking on flat
+if strategy.position_size == 0
+    entryPrice       := na
+    highestSinceEntry := na
+    lowestSinceEntry  := na
+
+// ═══════════════════════════════════════════════════════════
+// PLOTTING — ICHIMOKU CLOUD
+// ═══════════════════════════════════════════════════════════
+
+// Tenkan & Kijun
+plot(tenkan, "Tenkan-sen",  color=color.new(#2962FF, 0), linewidth=1)
+plot(kijun,  "Kijun-sen",   color=color.new(#E91E63, 0), linewidth=2)
+
+// Cloud (Senkou Span A & B shifted forward)
+pA = plot(senkouA, "Senkou A", offset=displacement, color=color.new(#4CAF50, 80))
+pB = plot(senkouB, "Senkou B", offset=displacement, color=color.new(#FF5252, 80))
+fill(pA, pB, color=senkouA > senkouB ? color.new(#4CAF50, 90) : color.new(#FF5252, 90), title="Kumo Cloud")
+
+// Chikou Span
+plot(close, "Chikou Span", offset=-displacement, color=color.new(#FF9800, 60), linewidth=1)
+
+// Stop loss levels
+plot(strategy.position_size > 0 ? longStop : na,  "Long Stop",  color=color.red,   style=plot.style_circles, linewidth=2)
+plot(strategy.position_size < 0 ? shortStop : na, "Short Stop", color=color.green, style=plot.style_circles, linewidth=2)
+
+// Entry signals
+plotshape(longEntry,  "Long Signal",  shape.triangleup,   location.belowbar, color.new(#00E676, 0), size=size.small)
+plotshape(shortEntry, "Short Signal", shape.triangledown, location.abovebar, color.new(#FF1744, 0), size=size.small)
+
+// ═══════════════════════════════════════════════════════════
+// INFO TABLE
+// ═══════════════════════════════════════════════════════════
+
+// Helper functions for info table
+onOff(bool b) =>
+    b ? "ON" : "OFF"
+
+clr(bool b) =>
+    b ? color.new(#00E676, 0) : color.new(#FF1744, 0)
+
+var table infoTable = table.new(position.top_right, 2, 14, bgcolor=color.new(#111827, 10), border_width=1, border_color=color.new(#333333, 0))
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Ichimoku Advanced", text_color=color.new(#FFD700, 0), text_size=size.small, bgcolor=color.new(#1a1f36, 0))
+    table.cell(infoTable, 1, 0, str.tostring(tenkanPeriod) + "/" + str.tostring(kijunPeriod) + "/" + str.tostring(senkouBPeriod) + "/" + str.tostring(displacement), text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1f36, 0))
+
+    table.cell(infoTable, 0, 1, "TK Cross", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 1, onOff(reqTkCross), text_color=clr(reqTkCross), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 2, "Price vs Cloud", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 2, onOff(reqPriceCloud), text_color=clr(reqPriceCloud), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 3, "Cloud Color", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 3, onOff(reqCloudColor), text_color=clr(reqCloudColor), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 4, "Chikou", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 4, onOff(reqChikou), text_color=clr(reqChikou), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 5, "Kijun Slope", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 5, onOff(reqKijunSlope), text_color=clr(reqKijunSlope), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 6, "RSI Filter", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 6, useRsiFilter ? str.tostring(rsiLongThresh) + "/" + str.tostring(rsiShortThresh) : "OFF", text_color=clr(useRsiFilter), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 7, "ADX Filter", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 7, useAdxFilter ? "> " + str.tostring(adxThreshold) : "OFF", text_color=clr(useAdxFilter), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 8, "Exit TK/Cloud", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 8, onOff(exitOnTkCross) + " / " + onOff(exitOnCloudBreak), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 9, "Kijun Stop", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 9, onOff(useKijunStop), text_color=clr(useKijunStop), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 10, "ATR Stop", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 10, useAtrStop ? str.tostring(atrStopMult, "#.#") + "x" : "OFF", text_color=clr(useAtrStop), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 11, "ATR TP", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 11, useAtrTp ? str.tostring(atrTpMult, "#.#") + "x" : "OFF", text_color=clr(useAtrTp), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 12, "Longs", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 12, onOff(enableLongs), text_color=clr(enableLongs), text_size=size.tiny)
+
+    table.cell(infoTable, 0, 13, "Shorts", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 13, onOff(enableShorts), text_color=clr(enableShorts), text_size=size.tiny)

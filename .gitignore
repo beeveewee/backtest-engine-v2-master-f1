@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.DS_Store
+*.png
+*.html
+/results/
+
+# local/dev tooling (not part of backtester)
+.claude/
+superpowers/

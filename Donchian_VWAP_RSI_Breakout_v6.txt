@@ -1,0 +1,279 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// ░░░ Donchian Breakout + VWAP + RSI Strategy (Non-Repainting) ░░░
+// ══════════════════════════════════════════════════════════════════════════════
+// Pine Script v6 | Strategy for Live Execution
+// Market: Forex, Gold, Copper, Tesla, Multi-Asset
+// Timeframe: 15m–40m
+// Entry: Donchian Channel breakout confirmed by VWAP direction + RSI filter
+// Exit: Fixed 1:3 Risk-Reward ratio with ATR-based stop-loss
+// Direction: Configurable (Both / Long Only / Short Only)
+//
+// STRATEGY LOGIC:
+//   LONG  → Price breaks above Donchian upper band + Close > VWAP + RSI > 50
+//   SHORT → Price breaks below Donchian lower band + Close < VWAP + RSI < 50
+//   The VWAP acts as a directional bias filter (only trade breakouts with the
+//   intraday flow). RSI confirms momentum is aligned, filtering false breakouts.
+//
+// ANTI-REPAINTING MEASURES:
+//   1. calc_on_every_tick = false — evaluates only at confirmed bar close
+//   2. Donchian bands use high[1]/low[1] — excludes current forming bar
+//   3. RSI and VWAP use confirmed close data (guaranteed by calc_on_every_tick=false)
+//   4. Breakout detection compares close (confirmed) to previous Donchian bands
+//   5. No request.security() calls — single timeframe, zero HTF repainting risk
+//   6. ATR for stop calculation uses confirmed bar data only
+//   7. Orders execute on NEXT bar open (process_orders_on_close = false)
+//
+// REPAINTING CHECK:
+//   [x] Donchian upper = ta.highest(high[1], length) — shifted by 1, excludes live bar
+//   [x] Donchian lower = ta.lowest(low[1], length) — shifted by 1, excludes live bar
+//   [x] RSI uses close, confirmed via calc_on_every_tick=false
+//   [x] VWAP uses ta.vwap(hlc3) — standard non-repainting with confirmed bars
+//   [x] No request.security() with lookahead
+//   [x] ATR computed on confirmed bars
+//   [x] All strategy.entry() calls fire at bar close, fill at next bar open
+// ══════════════════════════════════════════════════════════════════════════════
+
+//@version=6
+strategy(
+     "Donchian + VWAP + RSI Breakout [Non-Repainting]",
+     overlay             = true,
+     calc_on_every_tick   = false,       // CRITICAL: only evaluate on bar close
+     process_orders_on_close = false,    // orders fill on NEXT bar open (realistic)
+     default_qty_type     = strategy.percent_of_equity,
+     default_qty_value    = 10,
+     initial_capital      = 10000,
+     currency             = currency.USD,
+     commission_type      = strategy.commission.percent,
+     commission_value     = 0.02,        // typical forex/CFD commission
+     slippage             = 2,           // 2 ticks slippage for realistic fills
+     pyramiding           = 0,           // one position at a time
+     max_bars_back        = 500
+     )
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── 100% NON-REPAINTING HTF FUNCTION ─────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Included per deliverable requirements. Not used in this single-TF strategy
+// but available if you add an HTF filter later.
+
+f_secure(_tf, _src) =>
+    request.security(syminfo.tickerid, _tf, _src[1], lookahead = barmerge.lookahead_off)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+color BULL_COLOR    = color.new(color.teal, 0)
+color BEAR_COLOR    = color.new(color.red, 0)
+color CHANNEL_COLOR = color.new(color.blue, 70)
+color VWAP_COLOR    = color.new(color.purple, 0)
+int   MIN_BARS      = 50   // minimum bars before trading (indicator warmup)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── INPUTS ───────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Trade Direction —
+string tradeDirInput    = input.string("Both", "Trade Direction", options = ["Both", "Long Only", "Short Only"], group = "Direction")
+bool   allowLongs       = tradeDirInput == "Both" or tradeDirInput == "Long Only"
+bool   allowShorts      = tradeDirInput == "Both" or tradeDirInput == "Short Only"
+
+// — Donchian Channel Settings —
+int   dcLenInput        = input.int(20,  "Donchian Length",     minval = 5, maxval = 200, group = "Donchian Channel")
+
+// — RSI Settings —
+int   rsiLenInput       = input.int(14,  "RSI Length",          minval = 2, group = "RSI")
+float rsiBullInput      = input.float(50, "RSI Bull Threshold (above = bullish)", minval = 30, maxval = 70, step = 1, group = "RSI")
+float rsiBearInput      = input.float(50, "RSI Bear Threshold (below = bearish)", minval = 30, maxval = 70, step = 1, group = "RSI")
+
+// — VWAP Settings —
+bool  useVwapInput      = input.bool(true, "Enable VWAP Filter", group = "VWAP",
+     tooltip = "Disable on assets without volume data (some forex feeds). VWAP requires volume.")
+
+// — ATR / Risk Settings —
+int   atrLenInput       = input.int(14,  "ATR Length",          minval = 1, group = "Risk")
+float atrSlMultInput    = input.float(1.5, "ATR Stop-Loss Multiplier", minval = 0.5, step = 0.1, group = "Risk")
+float rrRatioInput      = input.float(3.0, "Risk:Reward Ratio",  minval = 1.0, step = 0.5, group = "Risk",
+     tooltip = "Take-profit = Stop Distance × this value. 3.0 = 1:3 R:R")
+
+// — Position Sizing —
+float riskPctInput      = input.float(1.0, "Risk % of Equity",  minval = 0.1, maxval = 50, step = 0.1, group = "Position Sizing",
+     tooltip = "Percentage of equity risked per trade. 1-2% recommended.")
+
+// — Date Filter —
+bool  useDateFilterInput = input.bool(false, "Enable Date Filter", group = "Date Filter")
+int   startYearInput     = input.int(2020, "Start Year", minval = 2000, group = "Date Filter")
+int   startMonthInput    = input.int(1,    "Start Month", minval = 1, maxval = 12, group = "Date Filter")
+int   endYearInput       = input.int(2030, "End Year",   minval = 2000, group = "Date Filter")
+int   endMonthInput      = input.int(12,   "End Month",  minval = 1, maxval = 12, group = "Date Filter")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CALCULATIONS ─────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Edge Case: Enough bars for indicator warmup —
+bool hasEnoughBars = bar_index >= MIN_BARS
+
+// — Date Filter (timestamp-based for accurate cross-year filtering) —
+bool inDateRange = not useDateFilterInput or (
+     time >= timestamp(startYearInput, startMonthInput, 1, 0, 0) and
+     time <= timestamp(endYearInput, endMonthInput, 31, 23, 59))
+
+// ── Donchian Channel (NON-REPAINTING) ────────────────────────────────────────
+// CRITICAL: Uses high[1] and low[1] to exclude the current forming bar.
+// This means the channel represents the confirmed range of the PREVIOUS N bars.
+// A breakout is only valid when the CONFIRMED close exceeds this range.
+float dcUpper  = ta.highest(high[1], dcLenInput)   // highest high of previous N bars
+float dcLower  = ta.lowest(low[1], dcLenInput)      // lowest low of previous N bars
+float dcMiddle = (dcUpper + dcLower) / 2.0
+
+// ── RSI Calculation (confirmed close via calc_on_every_tick=false) ────────────
+float rsiValue = ta.rsi(close, rsiLenInput)
+
+// ── VWAP Calculation ─────────────────────────────────────────────────────────
+// ta.vwap uses hlc3 by default and resets each session.
+// With calc_on_every_tick=false, it only reads confirmed bar data.
+// NOTE: Some forex brokers don't provide volume — toggle off if VWAP is flat.
+float vwapValue = ta.vwap(hlc3)
+
+// ── ATR Calculation (confirmed bars) ─────────────────────────────────────────
+float atrValue = ta.atr(atrLenInput)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── SIGNAL LOGIC (all on confirmed bars) ─────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// LONG BREAKOUT:
+//   1. Close breaks above the previous Donchian upper band
+//   2. Close is above VWAP (intraday bullish flow)
+//   3. RSI is above bull threshold (momentum aligned)
+//
+// SHORT BREAKOUT:
+//   1. Close breaks below the previous Donchian lower band
+//   2. Close is below VWAP (intraday bearish flow)
+//   3. RSI is below bear threshold (momentum aligned)
+
+// — Donchian Breakout Detection —
+// close[1] <= dcUpper ensures the PREVIOUS bar was still inside the channel.
+// close > dcUpper means THIS confirmed bar just broke out.
+bool dcBreakUp   = close > dcUpper and close[1] <= dcUpper
+bool dcBreakDown = close < dcLower and close[1] >= dcLower
+
+// — VWAP Direction Filter —
+bool aboveVwap = useVwapInput ? (close > vwapValue) : true
+bool belowVwap = useVwapInput ? (close < vwapValue) : true
+
+// — RSI Momentum Confirmation —
+bool rsiBull = rsiValue > rsiBullInput
+bool rsiBear = rsiValue < rsiBearInput
+
+// — Combined Entry Conditions (direction-filtered) —
+bool longCondition  = allowLongs  and dcBreakUp   and aboveVwap and rsiBull and hasEnoughBars and inDateRange
+bool shortCondition = allowShorts and dcBreakDown  and belowVwap and rsiBear and hasEnoughBars and inDateRange
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── POSITION SIZING (ATR-based risk) ─────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Risk a fixed % of equity per trade.
+// Stop distance = ATR × multiplier.
+// Position size = (equity × risk%) / stop distance.
+// This normalizes risk across different instruments (forex, gold, stocks).
+
+float stopDistance  = atrValue * atrSlMultInput
+float tpDistance    = stopDistance * rrRatioInput    // TP at 1:3 R:R
+float riskAmount    = strategy.equity * (riskPctInput / 100.0)
+float positionSize  = stopDistance > 0 ? riskAmount / stopDistance : 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── STRATEGY EXECUTION ───────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Entries fire on confirmed bar close; orders fill on NEXT bar open.
+// strategy.exit() sets both SL and TP as bracket orders.
+// This is the most realistic and non-repainting execution model.
+
+// — Long Entry + Bracket Exit —
+if longCondition and strategy.position_size == 0
+    strategy.entry("Long", strategy.long, qty = positionSize)
+    strategy.exit("Long Exit", "Long",
+         stop  = close - stopDistance,
+         limit = close + tpDistance)
+
+// — Short Entry + Bracket Exit —
+if shortCondition and strategy.position_size == 0
+    strategy.entry("Short", strategy.short, qty = positionSize)
+    strategy.exit("Short Exit", "Short",
+         stop  = close + stopDistance,
+         limit = close - tpDistance)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── VISUALS ──────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Donchian Channel —
+pUpper = plot(dcUpper,  "DC Upper",  color = CHANNEL_COLOR, linewidth = 1)
+pLower = plot(dcLower,  "DC Lower",  color = CHANNEL_COLOR, linewidth = 1)
+plot(dcMiddle, "DC Middle", color = color.new(color.gray, 80), linewidth = 1, style = plot.style_cross)
+fill(pUpper, pLower, color = color.new(color.blue, 93), title = "DC Fill")
+
+// — VWAP —
+plot(useVwapInput ? vwapValue : na, "VWAP", color = VWAP_COLOR, linewidth = 2, style = plot.style_linebr)
+
+// — Entry Signal Markers —
+plotshape(longCondition  and strategy.position_size == 0, "Long Signal",
+     shape.triangleup,   location.belowbar, BULL_COLOR, size = size.small)
+plotshape(shortCondition and strategy.position_size == 0, "Short Signal",
+     shape.triangledown, location.abovebar, BEAR_COLOR, size = size.small)
+
+// — SL / TP Levels (visual reference for active trades) —
+var float activeSL = na
+var float activeTP = na
+
+if longCondition and strategy.position_size == 0
+    activeSL := close - stopDistance
+    activeTP := close + tpDistance
+else if shortCondition and strategy.position_size == 0
+    activeSL := close + stopDistance
+    activeTP := close - tpDistance
+else if strategy.position_size == 0
+    activeSL := na
+    activeTP := na
+
+plot(strategy.position_size != 0 ? activeSL : na, "Stop Loss",   color = color.new(color.red, 0),   style = plot.style_linebr, linewidth = 2)
+plot(strategy.position_size != 0 ? activeTP : na, "Take Profit", color = color.new(color.green, 0), style = plot.style_linebr, linewidth = 2)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── ALERTS (Webhook / Signum Compatible) ─────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+if longCondition and strategy.position_size == 0
+    alert('{"action":"buy","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"qty":' + str.tostring(positionSize) + ',"sl":' + str.tostring(close - stopDistance) + ',"tp":' + str.tostring(close + tpDistance) + '}', alert.freq_once_per_bar_close)
+
+if shortCondition and strategy.position_size == 0
+    alert('{"action":"sell","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"qty":' + str.tostring(positionSize) + ',"sl":' + str.tostring(close + stopDistance) + ',"tp":' + str.tostring(close - tpDistance) + '}', alert.freq_once_per_bar_close)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── INFO TABLE ───────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+var table infoTable = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 80), border_width = 1)
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Direction",    text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 0, tradeDirInput,  text_color = color.yellow, text_size = size.small)
+    table.cell(infoTable, 0, 1, "DC Upper",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 1, str.tostring(dcUpper, "#.#####"), text_color = color.aqua, text_size = size.small)
+    table.cell(infoTable, 0, 2, "DC Lower",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 2, str.tostring(dcLower, "#.#####"), text_color = color.aqua, text_size = size.small)
+    table.cell(infoTable, 0, 3, "RSI",          text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 3, str.tostring(rsiValue, "#.##"), text_color = rsiValue > rsiBullInput ? color.teal : rsiValue < rsiBearInput ? color.red : color.gray, text_size = size.small)
+    table.cell(infoTable, 0, 4, "ATR",          text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 4, str.tostring(atrValue, "#.#####"), text_color = color.yellow, text_size = size.small)
+    table.cell(infoTable, 0, 5, "Stop Dist",    text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 5, str.tostring(stopDistance, "#.#####"), text_color = color.orange, text_size = size.small)
+    table.cell(infoTable, 0, 6, "TP Dist",      text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 6, str.tostring(tpDistance, "#.#####"), text_color = color.green, text_size = size.small)
+    table.cell(infoTable, 0, 7, "Pos Size",     text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, 7, str.tostring(positionSize, "#.##"), text_color = color.aqua, text_size = size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── END OF STRATEGY ──────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════

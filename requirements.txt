@@ -1,0 +1,8 @@
+numpy>=1.24
+pandas>=2.0
+matplotlib>=3.7
+flask>=2.3
+plotly>=5.0
+numba>=0.58
+ccxt>=4.0
+optuna>=3.6

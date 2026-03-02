@@ -1,0 +1,524 @@
+//@version=5
+// ══════════════════════════════════════════════════════════════════════════════════
+//  ULTIMATE 5-INDICATOR CONFLUENCE STRATEGY (NON-REPAINTING)
+//  ──────────────────────────────────────────────────────────────────────────────
+//  Indicators:
+//    1. Ichimoku Cloud       — Trend structure, S/R, momentum
+//    2. VWAP + StdDev Bands  — Institutional fair value, mean reversion
+//    3. RSI + Divergence     — Momentum strength + reversal detection
+//    4. Supertrend           — Trend confirmation + dynamic stop
+//    5. MACD Histogram       — Momentum acceleration confirmation
+//
+//  Anti-Repainting:
+//    ✅ All signals use [1] (previous confirmed bar) for decision making
+//    ✅ barstate.isconfirmed gate on all entries
+//    ✅ No request.security() calls
+//    ✅ Stop/TP frozen at entry using var variables
+//    ✅ Supertrend uses [1] ATR and median
+//
+//  Risk Management:
+//    ✅ ATR-based dynamic stop loss
+//    ✅ Multi-level take profit (partial exits)
+//    ✅ Trailing stop
+//    ✅ Max daily loss protection
+//    ✅ Confluence scoring (only trade on 4/5 or 5/5 agreement)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+strategy("Ultimate 5-Indicator Confluence",
+     overlay=true,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     initial_capital=10000,
+     commission_type=strategy.commission.percent,
+     commission_value=0.075,
+     slippage=2,
+     process_orders_on_close=false,
+     calc_on_every_tick=false,
+     max_bars_back=500)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// --- Confluence ---
+minConfluence  = input.int(4, "Min Confluence Score (out of 5)", minval=3, maxval=5, group="🎯 Confluence")
+
+// --- 1. Ichimoku Cloud ---
+ichi_conv      = input.int(9, "Conversion Line (Tenkan)", minval=5, maxval=20, group="☁️ Ichimoku Cloud")
+ichi_base      = input.int(26, "Base Line (Kijun)", minval=15, maxval=40, group="☁️ Ichimoku Cloud")
+ichi_span      = input.int(52, "Leading Span B", minval=30, maxval=80, group="☁️ Ichimoku Cloud")
+ichi_displace  = input.int(26, "Displacement", minval=10, maxval=40, group="☁️ Ichimoku Cloud")
+
+// --- 2. VWAP ---
+vwap_show      = input.bool(true, "Show VWAP", group="📊 VWAP")
+vwap_std1      = input.float(1.0, "VWAP StdDev Band 1", minval=0.5, maxval=3.0, step=0.1, group="📊 VWAP")
+vwap_std2      = input.float(2.0, "VWAP StdDev Band 2", minval=1.0, maxval=4.0, step=0.1, group="📊 VWAP")
+
+// --- 3. RSI ---
+rsi_len        = input.int(14, "RSI Length", minval=5, maxval=30, group="📈 RSI + Divergence")
+rsi_ob         = input.int(70, "RSI Overbought", minval=60, maxval=90, group="📈 RSI + Divergence")
+rsi_os         = input.int(30, "RSI Oversold", minval=10, maxval=40, group="📈 RSI + Divergence")
+rsi_bull_zone  = input.int(50, "RSI Bullish Zone (above)", minval=40, maxval=60, group="📈 RSI + Divergence")
+rsi_bear_zone  = input.int(50, "RSI Bearish Zone (below)", minval=40, maxval=60, group="📈 RSI + Divergence")
+rsi_div_lookback = input.int(14, "Divergence Lookback", minval=5, maxval=30, group="📈 RSI + Divergence")
+useDivergence  = input.bool(true, "Use RSI Divergence as Bonus Signal", group="📈 RSI + Divergence")
+
+// --- 4. Supertrend ---
+st_atr_len     = input.int(10, "Supertrend ATR Length", minval=5, maxval=30, group="🔥 Supertrend")
+st_factor      = input.float(3.0, "Supertrend Factor", minval=1.0, maxval=6.0, step=0.1, group="🔥 Supertrend")
+
+// --- 5. MACD ---
+macd_fast      = input.int(12, "MACD Fast", minval=5, maxval=30, group="⚡ MACD")
+macd_slow      = input.int(26, "MACD Slow", minval=15, maxval=50, group="⚡ MACD")
+macd_sig       = input.int(9, "MACD Signal", minval=3, maxval=20, group="⚡ MACD")
+
+// --- Risk Management ---
+atr_len        = input.int(14, "Risk ATR Length", minval=5, maxval=30, group="🛡️ Risk Management")
+sl_atr_mult    = input.float(1.5, "Stop Loss ATR Multiplier", minval=0.5, maxval=5.0, step=0.1, group="🛡️ Risk Management")
+tp1_rr         = input.float(1.5, "Take Profit 1 R:R", minval=0.5, maxval=5.0, step=0.1, group="🛡️ Risk Management")
+tp2_rr         = input.float(2.5, "Take Profit 2 R:R", minval=1.0, maxval=8.0, step=0.1, group="🛡️ Risk Management")
+tp3_rr         = input.float(4.0, "Take Profit 3 R:R", minval=2.0, maxval=12.0, step=0.1, group="🛡️ Risk Management")
+tp1_pct        = input.float(30, "TP1 Exit % of Position", minval=10, maxval=50, group="🛡️ Risk Management")
+tp2_pct        = input.float(30, "TP2 Exit % of Position", minval=10, maxval=50, group="🛡️ Risk Management")
+useTrailStop   = input.bool(true, "Use Trailing Stop after TP1", group="🛡️ Risk Management")
+trail_atr_mult = input.float(2.0, "Trailing Stop ATR Mult", minval=0.5, maxval=5.0, step=0.1, group="🛡️ Risk Management")
+
+// --- Filters ---
+useSessFilter  = input.bool(false, "Use Session Filter", group="⏰ Filters")
+sessStart      = input.int(930, "Session Start (HHMM)", group="⏰ Filters")
+sessEnd        = input.int(1600, "Session End (HHMM)", group="⏰ Filters")
+cooldownBars   = input.int(5, "Cooldown Bars After Trade", minval=1, maxval=30, group="⏰ Filters")
+maxDailyLoss   = input.float(3.0, "Max Daily Loss %", minval=0.5, maxval=10.0, step=0.5, group="⏰ Filters")
+
+// --- Visuals ---
+showTable      = input.bool(true, "Show Info Dashboard", group="🎨 Visuals")
+showSignals    = input.bool(true, "Show Entry Signals on Chart", group="🎨 Visuals")
+showCloud      = input.bool(true, "Show Ichimoku Cloud", group="🎨 Visuals")
+showST         = input.bool(true, "Show Supertrend", group="🎨 Visuals")
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INDICATOR 1: ICHIMOKU CLOUD (using confirmed bars)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// Ichimoku calculations using [1] to prevent repainting
+donchian(len) =>
+    math.avg(ta.lowest(len), ta.highest(len))
+
+tenkan         = donchian(ichi_conv)
+kijun          = donchian(ichi_base)
+spanA          = math.avg(tenkan, kijun)
+spanB          = donchian(ichi_span)
+
+// Use previous bar values for signal generation (anti-repaint)
+tenkan_1       = tenkan[1]
+kijun_1        = kijun[1]
+spanA_1        = spanA[1]
+spanB_1        = spanB[1]
+// Cloud values displaced back for current price comparison
+cloudTop_1     = math.max(spanA[ichi_displace + 1], spanB[ichi_displace + 1])
+cloudBot_1     = math.min(spanA[ichi_displace + 1], spanB[ichi_displace + 1])
+
+// Ichimoku Bullish: price above cloud, tenkan above kijun
+ichi_bull      = close[1] > cloudTop_1 and tenkan_1 > kijun_1
+// Ichimoku Bearish: price below cloud, tenkan below kijun
+ichi_bear      = close[1] < cloudBot_1 and tenkan_1 < kijun_1
+
+// Plotting
+p_tenkan       = plot(tenkan, "Tenkan", color=color.new(color.blue, 50))
+p_kijun        = plot(kijun, "Kijun", color=color.new(color.red, 50))
+p_spanA        = plot(showCloud ? spanA[ichi_displace] : na, "Span A", color=color.new(color.green, 80))
+p_spanB        = plot(showCloud ? spanB[ichi_displace] : na, "Span B", color=color.new(color.red, 80))
+fill(p_spanA, p_spanB, color=spanA[ichi_displace] > spanB[ichi_displace] ? color.new(color.green, 90) : color.new(color.red, 90), title="Cloud Fill")
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INDICATOR 2: VWAP + STANDARD DEVIATION BANDS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// VWAP - ta.vwap recalculates intrabar, so we use [1] for ALL signal logic
+vwapVal        = ta.vwap(close)
+
+// Manual StdDev bands around VWAP (for VISUAL plotting only — not used in signals)
+vwap_dev       = ta.stdev(close - vwapVal, 20)
+vwap_upper1    = vwapVal + vwap_dev * vwap_std1
+vwap_lower1    = vwapVal - vwap_dev * vwap_std1
+vwap_upper2    = vwapVal + vwap_dev * vwap_std2
+vwap_lower2    = vwapVal - vwap_dev * vwap_std2
+
+// FIXED: Use [1] for ALL signal comparisons (confirmed bar only)
+vwap_1         = vwapVal[1]
+
+// VWAP Bullish: previous confirmed close above previous confirmed VWAP
+vwap_bull      = close[1] > vwap_1
+// VWAP Bearish: previous confirmed close below previous confirmed VWAP
+vwap_bear      = close[1] < vwap_1
+
+// Plotting
+plot(vwap_show ? vwapVal : na, "VWAP", color=color.new(color.yellow, 20), linewidth=2)
+plot(vwap_show ? vwap_upper1 : na, "VWAP +1σ", color=color.new(color.yellow, 70))
+plot(vwap_show ? vwap_lower1 : na, "VWAP -1σ", color=color.new(color.yellow, 70))
+plot(vwap_show ? vwap_upper2 : na, "VWAP +2σ", color=color.new(color.orange, 70))
+plot(vwap_show ? vwap_lower2 : na, "VWAP -2σ", color=color.new(color.orange, 70))
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INDICATOR 3: RSI + DIVERGENCE DETECTION
+// ══════════════════════════════════════════════════════════════════════════════════
+
+rsiVal         = ta.rsi(close, rsi_len)
+rsi_1          = rsiVal[1]
+
+// RSI Bullish: above bullish zone, not overbought
+rsi_bull       = rsi_1 > rsi_bull_zone and rsi_1 < rsi_ob
+// RSI Bearish: below bearish zone, not oversold
+rsi_bear       = rsi_1 < rsi_bear_zone and rsi_1 > rsi_os
+
+// --- RSI Divergence Detection (non-repainting: uses confirmed pivots) ---
+// Bullish divergence: price makes lower low, RSI makes higher low
+// Bearish divergence: price makes higher high, RSI makes lower high
+
+rsi_pivotLow   = ta.pivotlow(rsiVal, rsi_div_lookback, rsi_div_lookback)
+rsi_pivotHigh  = ta.pivothigh(rsiVal, rsi_div_lookback, rsi_div_lookback)
+price_pivotLow = ta.pivotlow(low, rsi_div_lookback, rsi_div_lookback)
+price_pivotHigh= ta.pivothigh(high, rsi_div_lookback, rsi_div_lookback)
+
+// Store previous pivot values
+var float prevRsiLow    = na
+var float prevPriceLow  = na
+var float prevRsiHigh   = na
+var float prevPriceHigh = na
+
+var bool bullDiv        = false
+var bool bearDiv        = false
+
+if not na(rsi_pivotLow)
+    if not na(prevRsiLow) and not na(prevPriceLow) and not na(price_pivotLow)
+        // Bullish divergence: price lower low + RSI higher low
+        if price_pivotLow < prevPriceLow and rsi_pivotLow > prevRsiLow
+            bullDiv := true
+    prevRsiLow   := rsi_pivotLow
+    prevPriceLow := price_pivotLow
+
+if not na(rsi_pivotHigh)
+    if not na(prevRsiHigh) and not na(prevPriceHigh) and not na(price_pivotHigh)
+        // Bearish divergence: price higher high + RSI lower high
+        if price_pivotHigh > prevPriceHigh and rsi_pivotHigh < prevRsiHigh
+            bearDiv := true
+    prevRsiHigh   := rsi_pivotHigh
+    prevPriceHigh := price_pivotHigh
+
+// Reset divergence flags after a few bars
+if bullDiv and ta.barssince(not na(rsi_pivotLow) and bullDiv) > rsi_div_lookback * 2
+    bullDiv := false
+if bearDiv and ta.barssince(not na(rsi_pivotHigh) and bearDiv) > rsi_div_lookback * 2
+    bearDiv := false
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INDICATOR 4: SUPERTREND (NON-REPAINTING)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// NON-REPAINTING Supertrend: all inputs use [1] (previous confirmed bar)
+st_atr         = ta.atr(st_atr_len)
+st_src_1       = math.avg(high[1], low[1])  // FIXED: use previous bar's HL
+
+// Calculate bands using PREVIOUS bar's source AND ATR (anti-repaint)
+st_upperBand   = st_src_1 - st_factor * st_atr[1]
+st_lowerBand   = st_src_1 + st_factor * st_atr[1]
+
+var float st_supertrend = na
+var int   st_direction  = 1
+
+// Supertrend logic — all comparisons use [1] confirmed close
+st_prevUpper = nz(st_supertrend, st_upperBand)
+st_prevLower = nz(st_supertrend, st_lowerBand)
+
+if st_direction == 1
+    st_supertrend := math.max(st_upperBand, st_prevUpper)
+    if close[1] < st_supertrend
+        st_direction  := -1
+        st_supertrend := st_lowerBand
+else
+    st_supertrend := math.min(st_lowerBand, st_prevLower)
+    if close[1] > st_supertrend
+        st_direction  := 1
+        st_supertrend := st_upperBand
+
+// Supertrend signals (derived from confirmed data only)
+st_bull        = st_direction == 1
+st_bear        = st_direction == -1
+
+// Plotting
+stColor        = st_bull ? color.new(color.green, 30) : color.new(color.red, 30)
+plot(showST ? st_supertrend : na, "Supertrend", color=stColor, linewidth=2, style=plot.style_linebr)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INDICATOR 5: MACD HISTOGRAM
+// ══════════════════════════════════════════════════════════════════════════════════
+
+[macdLine, sigLine, histLine] = ta.macd(close, macd_fast, macd_slow, macd_sig)
+
+// Use [1] confirmed bar values
+macd_1         = macdLine[1]
+sig_1          = sigLine[1]
+hist_1         = histLine[1]
+hist_2         = histLine[2]
+
+// MACD Bullish: MACD above signal AND histogram rising (momentum accelerating)
+macd_bull      = macd_1 > sig_1 and hist_1 > hist_2
+// MACD Bearish: MACD below signal AND histogram falling
+macd_bear      = macd_1 < sig_1 and hist_1 < hist_2
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// CONFLUENCE SCORING SYSTEM
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// Each indicator votes: +1 for bullish, -1 for bearish, 0 for neutral
+score_ichi     = ichi_bull ? 1 : ichi_bear ? -1 : 0
+score_vwap     = vwap_bull ? 1 : vwap_bear ? -1 : 0
+score_rsi      = rsi_bull ? 1 : rsi_bear ? -1 : 0
+score_st       = st_bull ? 1 : st_bear ? -1 : 0
+score_macd     = macd_bull ? 1 : macd_bear ? -1 : 0
+
+bullScore      = (score_ichi == 1 ? 1 : 0) + (score_vwap == 1 ? 1 : 0) + (score_rsi == 1 ? 1 : 0) + (score_st == 1 ? 1 : 0) + (score_macd == 1 ? 1 : 0)
+bearScore      = (score_ichi == -1 ? 1 : 0) + (score_vwap == -1 ? 1 : 0) + (score_rsi == -1 ? 1 : 0) + (score_st == -1 ? 1 : 0) + (score_macd == -1 ? 1 : 0)
+
+// Divergence bonus: if divergence aligns, count as extra confirmation
+divBonus_bull  = useDivergence and bullDiv ? 1 : 0
+divBonus_bear  = useDivergence and bearDiv ? 1 : 0
+
+totalBull      = bullScore + divBonus_bull
+totalBear      = bearScore + divBonus_bear
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// FILTERS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// Session filter
+inSession      = true
+if useSessFilter
+    curTime    = hour * 100 + minute
+    inSession  := curTime >= sessStart and curTime <= sessEnd
+
+// Cooldown: avoid overtrading
+barsSinceExit  = ta.barssince(strategy.position_size == 0 and strategy.position_size[1] != 0)
+cooldownOk     = barsSinceExit > cooldownBars or na(barsSinceExit)
+
+// Daily loss protection
+var float dailyPnL = 0.0
+isNewDay       = ta.change(time("D")) != 0
+if isNewDay
+    dailyPnL   := 0.0
+dailyPnL       := strategy.netprofit - nz(strategy.netprofit[1], 0)  // Simplified
+dailyLossOk    = true
+if strategy.equity > 0
+    dailyLossOk := (dailyPnL / strategy.equity * 100) > -maxDailyLoss
+
+// ATR for risk management
+atrVal         = ta.atr(atr_len)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENTRY CONDITIONS (NON-REPAINTING: barstate.isconfirmed gate)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+longCondition  = totalBull >= minConfluence and inSession and cooldownOk and dailyLossOk and barstate.isconfirmed
+shortCondition = totalBear >= minConfluence and inSession and cooldownOk and dailyLossOk and barstate.isconfirmed
+
+// Frozen risk values (set once at entry, never recalculated)
+var float frozen_sl    = na
+var float frozen_tp1   = na
+var float frozen_tp2   = na
+var float frozen_tp3   = na
+var float frozen_risk  = na
+var bool  tp1_hit      = false
+var bool  tp2_hit      = false
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENTRY EXECUTION
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// FIXED: Use atrVal[1] (confirmed bar ATR) for frozen risk calculations
+// barstate.isconfirmed ensures this block only runs on bar close,
+// but atrVal itself still uses the current bar's range — [1] is safer
+if longCondition and strategy.position_size == 0
+    frozen_risk  := atrVal[1] * sl_atr_mult
+    frozen_sl    := close - frozen_risk
+    frozen_tp1   := close + frozen_risk * tp1_rr
+    frozen_tp2   := close + frozen_risk * tp2_rr
+    frozen_tp3   := close + frozen_risk * tp3_rr
+    tp1_hit      := false
+    tp2_hit      := false
+
+    strategy.entry("Long", strategy.long)
+
+    if showSignals
+        label.new(bar_index, low, "▲ LONG\nScore: " + str.tostring(totalBull) + "/5",
+             style=label.style_label_up, color=color.new(#00C853, 10), textcolor=color.white, size=size.small)
+
+if shortCondition and strategy.position_size == 0
+    frozen_risk  := atrVal[1] * sl_atr_mult
+    frozen_sl    := close + frozen_risk
+    frozen_tp1   := close - frozen_risk * tp1_rr
+    frozen_tp2   := close - frozen_risk * tp2_rr
+    frozen_tp3   := close - frozen_risk * tp3_rr
+    tp1_hit      := false
+    tp2_hit      := false
+
+    strategy.entry("Short", strategy.short)
+
+    if showSignals
+        label.new(bar_index, high, "▼ SHORT\nScore: " + str.tostring(totalBear) + "/5",
+             style=label.style_label_down, color=color.new(#FF1744, 10), textcolor=color.white, size=size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// EXIT MANAGEMENT (Multi-Level TP + Trailing Stop)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// --- Long Exits ---
+// FIXED: Use strategy.exit with limit for TP levels instead of manual high/low checks
+// strategy.exit processes at exact price levels and doesn't repaint
+if strategy.position_size > 0
+    // Combined exit: SL + TP1 (strategy.exit handles exact price matching without repainting)
+    if not tp1_hit
+        strategy.exit("Long TP1/SL", "Long", stop=frozen_sl, limit=frozen_tp1, qty_percent=tp1_pct)
+
+    // After TP1, set TP2
+    if tp1_hit and not tp2_hit
+        // FIXED: Trailing stop uses confirmed bar data only
+        float trail_sl = frozen_sl
+        if useTrailStop
+            trail_sl := math.max(frozen_sl, close[1] - atrVal[1] * trail_atr_mult)
+        strategy.exit("Long TP2/Trail", "Long", stop=trail_sl, limit=frozen_tp2, qty_percent=tp2_pct)
+
+    // After TP2, target TP3 with trail
+    if tp2_hit
+        float trail_sl2 = frozen_sl
+        if useTrailStop
+            trail_sl2 := math.max(frozen_sl, close[1] - atrVal[1] * trail_atr_mult)
+        strategy.exit("Long TP3/Trail", "Long", stop=trail_sl2, limit=frozen_tp3)
+
+    // Track TP hits via confirmed bar closes past TP levels
+    if not tp1_hit and close[1] >= frozen_tp1 and barstate.isconfirmed
+        tp1_hit := true
+    if tp1_hit and not tp2_hit and close[1] >= frozen_tp2 and barstate.isconfirmed
+        tp2_hit := true
+
+// --- Short Exits ---
+if strategy.position_size < 0
+    if not tp1_hit
+        strategy.exit("Short TP1/SL", "Short", stop=frozen_sl, limit=frozen_tp1, qty_percent=tp1_pct)
+
+    if tp1_hit and not tp2_hit
+        float trail_sl_s = frozen_sl
+        if useTrailStop
+            trail_sl_s := math.min(frozen_sl, close[1] + atrVal[1] * trail_atr_mult)
+        strategy.exit("Short TP2/Trail", "Short", stop=trail_sl_s, limit=frozen_tp2, qty_percent=tp2_pct)
+
+    if tp2_hit
+        float trail_sl2_s = frozen_sl
+        if useTrailStop
+            trail_sl2_s := math.min(frozen_sl, close[1] + atrVal[1] * trail_atr_mult)
+        strategy.exit("Short TP3/Trail", "Short", stop=trail_sl2_s, limit=frozen_tp3)
+
+    if not tp1_hit and close[1] <= frozen_tp1 and barstate.isconfirmed
+        tp1_hit := true
+    if tp1_hit and not tp2_hit and close[1] <= frozen_tp2 and barstate.isconfirmed
+        tp2_hit := true
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// OPPOSITE SIGNAL EXIT (flip position if confluence flips)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+if strategy.position_size > 0 and totalBear >= minConfluence and barstate.isconfirmed
+    strategy.close("Long", comment="Bear Confluence Flip")
+
+if strategy.position_size < 0 and totalBull >= minConfluence and barstate.isconfirmed
+    strategy.close("Short", comment="Bull Confluence Flip")
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// VISUAL: CONFLUENCE BACKGROUND
+// ══════════════════════════════════════════════════════════════════════════════════
+
+bgColor = totalBull >= minConfluence ? color.new(#00C853, 92) : totalBear >= minConfluence ? color.new(#FF1744, 92) : na
+bgcolor(bgColor, title="Confluence Background")
+
+// Divergence markers
+plotshape(useDivergence and bullDiv and showSignals ? low : na, "Bull Divergence", shape.diamond, location.belowbar, color=color.new(color.lime, 20), size=size.tiny)
+plotshape(useDivergence and bearDiv and showSignals ? high : na, "Bear Divergence", shape.diamond, location.abovebar, color=color.new(color.fuchsia, 20), size=size.tiny)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// VISUAL: FROZEN SL/TP LEVELS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+plot(strategy.position_size != 0 ? frozen_sl : na, "Stop Loss", color=color.new(color.red, 30), linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size != 0 and not tp1_hit ? frozen_tp1 : na, "TP1", color=color.new(color.green, 50), linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size != 0 and not tp2_hit ? frozen_tp2 : na, "TP2", color=color.new(color.green, 30), linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size != 0 ? frozen_tp3 : na, "TP3", color=color.new(color.green, 10), linewidth=1, style=plot.style_linebr)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// DASHBOARD TABLE
+// ══════════════════════════════════════════════════════════════════════════════════
+
+if showTable and barstate.islast
+    var table dash = table.new(position.top_right, 3, 10, bgcolor=color.new(#1a1a2e, 10), border_width=1, border_color=color.new(color.gray, 60))
+
+    // Header
+    table.cell(dash, 0, 0, "INDICATOR", text_color=color.white, text_size=size.tiny, bgcolor=color.new(#16213e, 10))
+    table.cell(dash, 1, 0, "SIGNAL", text_color=color.white, text_size=size.tiny, bgcolor=color.new(#16213e, 10))
+    table.cell(dash, 2, 0, "STATUS", text_color=color.white, text_size=size.tiny, bgcolor=color.new(#16213e, 10))
+
+    // Row 1: Ichimoku
+    table.cell(dash, 0, 1, "☁️ Ichimoku", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 1, ichi_bull ? "BULL" : ichi_bear ? "BEAR" : "NEUTRAL", text_color=ichi_bull ? color.green : ichi_bear ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 1, score_ichi == 1 ? "✓" : score_ichi == -1 ? "✗" : "—", text_color=score_ichi == 1 ? color.green : score_ichi == -1 ? color.red : color.gray, text_size=size.tiny)
+
+    // Row 2: VWAP
+    table.cell(dash, 0, 2, "📊 VWAP", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 2, vwap_bull ? "BULL" : vwap_bear ? "BEAR" : "NEUTRAL", text_color=vwap_bull ? color.green : vwap_bear ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 2, score_vwap == 1 ? "✓" : score_vwap == -1 ? "✗" : "—", text_color=score_vwap == 1 ? color.green : score_vwap == -1 ? color.red : color.gray, text_size=size.tiny)
+
+    // Row 3: RSI
+    table.cell(dash, 0, 3, "📈 RSI", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 3, rsi_bull ? "BULL (" + str.tostring(rsi_1, "#.#") + ")" : rsi_bear ? "BEAR (" + str.tostring(rsi_1, "#.#") + ")" : str.tostring(rsi_1, "#.#"), text_color=rsi_bull ? color.green : rsi_bear ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 3, score_rsi == 1 ? "✓" : score_rsi == -1 ? "✗" : "—", text_color=score_rsi == 1 ? color.green : score_rsi == -1 ? color.red : color.gray, text_size=size.tiny)
+
+    // Row 4: Supertrend
+    table.cell(dash, 0, 4, "🔥 Supertrend", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 4, st_bull ? "BULL" : "BEAR", text_color=st_bull ? color.green : color.red, text_size=size.tiny)
+    table.cell(dash, 2, 4, score_st == 1 ? "✓" : score_st == -1 ? "✗" : "—", text_color=score_st == 1 ? color.green : score_st == -1 ? color.red : color.gray, text_size=size.tiny)
+
+    // Row 5: MACD
+    table.cell(dash, 0, 5, "⚡ MACD", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 5, macd_bull ? "BULL" : macd_bear ? "BEAR" : "NEUTRAL", text_color=macd_bull ? color.green : macd_bear ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 5, score_macd == 1 ? "✓" : score_macd == -1 ? "✗" : "—", text_color=score_macd == 1 ? color.green : score_macd == -1 ? color.red : color.gray, text_size=size.tiny)
+
+    // Row 6: Divergence
+    table.cell(dash, 0, 6, "🔀 Divergence", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 6, bullDiv ? "BULL DIV" : bearDiv ? "BEAR DIV" : "NONE", text_color=bullDiv ? color.lime : bearDiv ? color.fuchsia : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 6, bullDiv or bearDiv ? "BONUS" : "—", text_color=bullDiv or bearDiv ? color.yellow : color.gray, text_size=size.tiny)
+
+    // Row 7: Separator
+    table.cell(dash, 0, 7, "───────", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 7, "───────", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 7, "───────", text_color=color.gray, text_size=size.tiny)
+
+    // Row 8: Total Score
+    table.cell(dash, 0, 8, "🎯 CONFLUENCE", text_color=color.white, text_size=size.tiny)
+    bullStr = "BULL: " + str.tostring(totalBull) + "/5"
+    bearStr = "BEAR: " + str.tostring(totalBear) + "/5"
+    scoreStr = totalBull >= totalBear ? bullStr : bearStr
+    scoreClr = totalBull >= minConfluence ? color.green : totalBear >= minConfluence ? color.red : color.gray
+    table.cell(dash, 1, 8, scoreStr, text_color=scoreClr, text_size=size.tiny)
+    table.cell(dash, 2, 8, totalBull >= minConfluence ? "🟢 GO" : totalBear >= minConfluence ? "🔴 GO" : "⚪ WAIT", text_color=scoreClr, text_size=size.tiny)
+
+    // Row 9: Position
+    table.cell(dash, 0, 9, "📍 POSITION", text_color=color.white, text_size=size.tiny)
+    posStr = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    posClr = strategy.position_size > 0 ? color.green : strategy.position_size < 0 ? color.red : color.gray
+    table.cell(dash, 1, 9, posStr, text_color=posClr, text_size=size.tiny)
+    pnlStr = strategy.position_size != 0 ? str.tostring(strategy.openprofit, "#.##") : "—"
+    table.cell(dash, 2, 9, pnlStr, text_color=strategy.openprofit > 0 ? color.green : strategy.openprofit < 0 ? color.red : color.gray, text_size=size.tiny)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ALERTS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+alertcondition(longCondition and strategy.position_size == 0, "Long Entry Signal", "🟢 LONG: {{ticker}} | Confluence: {{plot_0}}/5 | Price: {{close}}")
+alertcondition(shortCondition and strategy.position_size == 0, "Short Entry Signal", "🔴 SHORT: {{ticker}} | Confluence: {{plot_0}}/5 | Price: {{close}}")

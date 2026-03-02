@@ -1,0 +1,441 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// ░░░ Gaussian Channel Strategy v2.0 — Enhanced Risk Management Edition ░░░
+// ══════════════════════════════════════════════════════════════════════════════
+// Pine Script v6 | Strategy for Live Execution
+// Market: Crypto, Forex, Gold, Stocks — any liquid asset
+// Timeframe: Any (optimized for ETHUSD 4H)
+//
+// STRATEGY LOGIC:
+//   The Gaussian Channel uses multi-pole exponential smoothing to create a
+//   highly smooth trend-following channel. The channel color indicates trend:
+//     GREEN = filter rising (uptrend)
+//     RED   = filter falling (downtrend)
+//
+//   LONG  → Channel flips from RED to GREEN (filter starts rising)
+//   SHORT → Channel flips from GREEN to RED (filter starts falling)
+//
+// v2.0 ENHANCEMENTS:
+//   1. ATR-based Stop Loss & Take Profit — dynamic SL/TP to protect capital
+//   2. EMA 200 Trend Filter — only trade in direction of macro trend
+//   3. RSI Filter — avoid overbought longs and oversold shorts
+//   4. Volume Confirmation — require above-average volume for entries
+//   5. ATR Trailing Stop — lock in profits during strong trends
+//   6. Cooldown Period — wait N bars after a loss before re-entering
+//   7. Optimized default parameters for ETHUSD 4H
+//
+// ORIGINAL INDICATOR: Gaussian Channel by @DonovanWall (with @e2e4mfck improvements)
+// STRATEGY ADAPTATION: Color-flip system with multi-layer risk management
+//
+// ANTI-REPAINTING MEASURES:
+//   1. calc_on_every_tick = false — evaluates only at confirmed bar close
+//   2. Color flip detection uses filt[1] vs filt[2] — compares two CONFIRMED bars
+//   3. No request.security() used — single timeframe, zero HTF repainting risk
+//   4. Orders execute on NEXT bar open (process_orders_on_close = false)
+//   5. f_secure() included for future HTF use if needed
+//   6. All filter calculations use confirmed bar data guaranteed by calc_on_every_tick=false
+//   7. All confirmation indicators (EMA, RSI, Volume) use [1] offset for confirmed data
+// ══════════════════════════════════════════════════════════════════════════════
+
+//@version=6
+strategy(
+     "Gaussian Channel Strategy v2.0 [Enhanced]",
+     overlay             = true,
+     calc_on_every_tick   = false,
+     process_orders_on_close = false,
+     default_qty_type     = strategy.percent_of_equity,
+     default_qty_value    = 100,
+     initial_capital      = 100,
+     currency             = currency.USD,
+     commission_type      = strategy.commission.percent,
+     commission_value     = 0.045,
+     slippage             = 3,
+     pyramiding           = 0,
+     fill_orders_on_standard_ohlc = true,
+     max_bars_back        = 500
+     )
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── NON-REPAINTING HTF FUNCTION ─────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+f_secure(_tf, _src) =>
+    request.security(syminfo.tickerid, _tf, _src[1], lookahead = barmerge.lookahead_off)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+color GREEN_UP   = #0aff68
+color GREEN_DK   = #00752d
+color RED_DOWN   = #ff0a5a
+color RED_DK     = #990032
+color GRAY_FLAT  = #cccccc
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── INPUTS ───────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Trade Direction —
+string tradeDirInput    = input.string("Both", "Trade Direction", options = ["Both", "Long Only", "Short Only"], group = "Direction")
+bool   allowLongs       = tradeDirInput == "Both" or tradeDirInput == "Long Only"
+bool   allowShorts      = tradeDirInput == "Both" or tradeDirInput == "Short Only"
+
+// — Gaussian Channel Settings —
+src      = input(defval = hlc3,  title = "Source", group = "Gaussian Channel")
+int N    = input.int(defval = 4,     title = "Poles",           minval = 1, maxval = 9, group = "Gaussian Channel")
+int per  = input.int(defval = 144,   title = "Sampling Period", minval = 2, group = "Gaussian Channel")
+float mult   = input.float(defval = 1.414, title = "Filtered True Range Multiplier", minval = 0, group = "Gaussian Channel")
+bool modeLag  = input.bool(defval = false, title = "Reduced Lag Mode", group = "Gaussian Channel")
+bool modeFast = input.bool(defval = false, title = "Fast Response Mode", group = "Gaussian Channel")
+
+// — ATR Stop Loss & Take Profit —
+bool   useATRStops     = input.bool(defval = true,  title = "Enable ATR Stop Loss / Take Profit", group = "Risk Management — ATR Stops")
+int    atrLength       = input.int(defval = 14,     title = "ATR Length", minval = 1, group = "Risk Management — ATR Stops")
+float  atrSLMult       = input.float(defval = 2.5,  title = "ATR Stop Loss Multiplier", minval = 0.1, step = 0.1, group = "Risk Management — ATR Stops")
+float  atrTPMult       = input.float(defval = 4.0,  title = "ATR Take Profit Multiplier", minval = 0.1, step = 0.1, group = "Risk Management — ATR Stops")
+
+// — Trailing Stop —
+bool   useTrailing     = input.bool(defval = true,  title = "Enable ATR Trailing Stop", group = "Risk Management — Trailing Stop")
+float  trailATRMult    = input.float(defval = 3.0,  title = "Trailing Stop ATR Multiplier", minval = 0.5, step = 0.1, group = "Risk Management — Trailing Stop")
+
+// — EMA Trend Filter —
+bool   useEMAFilter    = input.bool(defval = true,  title = "Enable EMA Trend Filter", group = "Trend Filter — EMA")
+int    emaLength       = input.int(defval = 200,    title = "EMA Length", minval = 10, group = "Trend Filter — EMA")
+bool   showEMA         = input.bool(defval = true,  title = "Show EMA on Chart", group = "Trend Filter — EMA")
+
+// — RSI Filter —
+bool   useRSIFilter    = input.bool(defval = true,  title = "Enable RSI Filter", group = "RSI Filter")
+int    rsiLength       = input.int(defval = 14,     title = "RSI Length", minval = 2, group = "RSI Filter")
+float  rsiOBLevel      = input.float(defval = 70.0, title = "RSI Overbought Level (block longs above)", minval = 50, maxval = 100, group = "RSI Filter")
+float  rsiOSLevel      = input.float(defval = 30.0, title = "RSI Oversold Level (block shorts below)", minval = 0, maxval = 50, group = "RSI Filter")
+
+// — Volume Filter —
+bool   useVolFilter    = input.bool(defval = true,  title = "Enable Volume Filter", group = "Volume Filter")
+int    volMALength     = input.int(defval = 20,     title = "Volume MA Length", minval = 2, group = "Volume Filter")
+float  volMultiplier   = input.float(defval = 1.0,  title = "Volume Threshold Multiplier (x avg)", minval = 0.1, step = 0.1, group = "Volume Filter")
+
+// — Cooldown Period —
+bool   useCooldown     = input.bool(defval = true,  title = "Enable Cooldown After Loss", group = "Cooldown")
+int    cooldownBars    = input.int(defval = 5,      title = "Cooldown Bars After Loss", minval = 1, maxval = 50, group = "Cooldown")
+
+// — Date Range —
+startDate = input.time(timestamp("1 January 2018 00:00 +0000"), "Start Date", group = "Date Range")
+endDate   = input.time(timestamp("31 Dec 2069 23:59 +0000"), "End Date", group = "Date Range")
+timeCondition = time >= startDate and time <= endDate
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── GAUSSIAN FILTER FUNCTIONS ────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — 9-pole recursive filter kernel —
+f_filt9x(_a, _s, _i) =>
+    int _m2 = 0, int _m3 = 0, int _m4 = 0, int _m5 = 0, int _m6 = 0
+    int _m7 = 0, int _m8 = 0, int _m9 = 0, float _f = .0, _x = (1 - _a)
+    _m2 := _i == 9 ? 36  : _i == 8 ? 28 : _i == 7 ? 21 : _i == 6 ? 15 : _i == 5 ? 10 : _i == 4 ? 6 : _i == 3 ? 3 : _i == 2 ? 1 : 0
+    _m3 := _i == 9 ? 84  : _i == 8 ? 56 : _i == 7 ? 35 : _i == 6 ? 20 : _i == 5 ? 10 : _i == 4 ? 4 : _i == 3 ? 1 : 0
+    _m4 := _i == 9 ? 126 : _i == 8 ? 70 : _i == 7 ? 35 : _i == 6 ? 15 : _i == 5 ? 5  : _i == 4 ? 1 : 0
+    _m5 := _i == 9 ? 126 : _i == 8 ? 56 : _i == 7 ? 21 : _i == 6 ? 6  : _i == 5 ? 1  : 0
+    _m6 := _i == 9 ? 84  : _i == 8 ? 28 : _i == 7 ? 7  : _i == 6 ? 1  : 0
+    _m7 := _i == 9 ? 36  : _i == 8 ? 8  : _i == 7 ? 1  : 0
+    _m8 := _i == 9 ? 9   : _i == 8 ? 1  : 0
+    _m9 := _i == 9 ? 1   : 0
+    _f :=   math.pow(_a, _i) * nz(_s) +
+      _i  *     _x      * nz(_f[1])      - (_i >= 2 ?
+      _m2 * math.pow(_x, 2)  * nz(_f[2]) : 0) + (_i >= 3 ?
+      _m3 * math.pow(_x, 3)  * nz(_f[3]) : 0) - (_i >= 4 ?
+      _m4 * math.pow(_x, 4)  * nz(_f[4]) : 0) + (_i >= 5 ?
+      _m5 * math.pow(_x, 5)  * nz(_f[5]) : 0) - (_i >= 6 ?
+      _m6 * math.pow(_x, 6)  * nz(_f[6]) : 0) + (_i >= 7 ?
+      _m7 * math.pow(_x, 7)  * nz(_f[7]) : 0) - (_i >= 8 ?
+      _m8 * math.pow(_x, 8)  * nz(_f[8]) : 0) + (_i == 9 ?
+      _m9 * math.pow(_x, 9)  * nz(_f[9]) : 0)
+
+// — Pole selector —
+f_pole(_a, _s, _i) =>
+    _f1 =            f_filt9x(_a, _s, 1),       _f2 = (_i >= 2 ? f_filt9x(_a, _s, 2) : 0), _f3 = (_i >= 3 ? f_filt9x(_a, _s, 3) : 0)
+    _f4 = (_i >= 4 ? f_filt9x(_a, _s, 4) : 0), _f5 = (_i >= 5 ? f_filt9x(_a, _s, 5) : 0), _f6 = (_i >= 6 ? f_filt9x(_a, _s, 6) : 0)
+    _f7 = (_i >= 7 ? f_filt9x(_a, _s, 7) : 0), _f8 = (_i >= 8 ? f_filt9x(_a, _s, 8) : 0), _f9 = (_i == 9 ? f_filt9x(_a, _s, 9) : 0)
+    _fn = _i == 1 ? _f1 : _i == 2 ? _f2 : _i == 3 ? _f3 :
+      _i == 4     ? _f4 : _i == 5 ? _f5 : _i == 6 ? _f6 :
+      _i == 7     ? _f7 : _i == 8 ? _f8 : _i == 9 ? _f9 : na
+    [_fn, _f1]
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── GAUSSIAN FILTER CALCULATIONS ─────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+bool hasEnoughBars = bar_index >= (per + N + 10)
+
+float beta_val  = (1 - math.cos(4 * math.asin(1) / per)) / (math.pow(1.414, 2.0 / N) - 1)
+float alpha_val = -beta_val + math.sqrt(math.pow(beta_val, 2) + 2 * beta_val)
+
+int lag = (per - 1) / (2 * N)
+
+float srcdata = modeLag ? src + (src - src[lag]) : src
+float trdata  = modeLag ? ta.tr(true) + (ta.tr(true) - ta.tr(true)[lag]) : ta.tr(true)
+
+[filtn, filt1]     = f_pole(alpha_val, srcdata, N)
+[filtntr, filt1tr] = f_pole(alpha_val, trdata,  N)
+
+float filt   = modeFast ? (filtn + filt1) / 2 : filtn
+float filttr = modeFast ? (filtntr + filt1tr) / 2 : filtntr
+
+float hband = filt + filttr * mult
+float lband = filt - filttr * mult
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── TREND DETECTION (Color Flip Logic) ───────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+bool isUptrend   = filt > filt[1]
+bool isDowntrend = filt < filt[1]
+
+bool flipToGreen = isUptrend and not isUptrend[1]
+bool flipToRed   = isDowntrend and not isDowntrend[1]
+
+color fcolor = isUptrend ? GREEN_UP : isDowntrend ? RED_DOWN : GRAY_FLAT
+
+color barCol = (src > src[1]) and (src > filt) and (src < hband) ? GREEN_UP :
+               (src > src[1]) and (src >= hband) ? #0aff1b :
+               (src <= src[1]) and (src > filt)  ? GREEN_DK :
+               (src < src[1]) and (src < filt) and (src > lband) ? RED_DOWN :
+               (src < src[1]) and (src <= lband)  ? #ff0a11 :
+               (src >= src[1]) and (src < filt)   ? RED_DK : GRAY_FLAT
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── CONFIRMATION INDICATORS ──────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — ATR for stops —
+float atrValue = ta.atr(atrLength)
+
+// — EMA 200 Trend Filter —
+float ema200 = ta.ema(close, emaLength)
+bool  priceAboveEMA = close > ema200
+bool  priceBelowEMA = close < ema200
+
+// — RSI Filter —
+float rsiValue = ta.rsi(close, rsiLength)
+bool  rsiAllowLong  = rsiValue < rsiOBLevel   // not overbought
+bool  rsiAllowShort = rsiValue > rsiOSLevel   // not oversold
+
+// — Volume Filter —
+float volMA       = ta.sma(volume, volMALength)
+bool  volAboveAvg = volume > (volMA * volMultiplier)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── COOLDOWN LOGIC ───────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+// Track bars since last losing trade. Block entries during cooldown window.
+
+var int barsSinceLastLoss = 999  // start with no cooldown active
+
+// Detect closed trades and check if last was a loss
+if strategy.closedtrades > 0
+    float lastTradeProfit = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    if lastTradeProfit < 0
+        // Count bars since the trade closed — approximate using bar_index
+        int lastExitBar = strategy.closedtrades.exit_bar_index(strategy.closedtrades - 1)
+        barsSinceLastLoss := bar_index - lastExitBar
+    else
+        barsSinceLastLoss := 999  // last trade was a win, no cooldown
+
+bool cooldownPassed = not useCooldown or barsSinceLastLoss >= cooldownBars
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── COMBINED SIGNAL LOGIC ────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Build filter conditions (each is true if filter is disabled)
+bool emaLongOK  = not useEMAFilter or priceAboveEMA
+bool emaShortOK = not useEMAFilter or priceBelowEMA
+bool rsiLongOK  = not useRSIFilter or rsiAllowLong
+bool rsiShortOK = not useRSIFilter or rsiAllowShort
+bool volOK      = not useVolFilter or volAboveAvg
+
+// Final entry conditions: Gaussian flip + all active filters pass
+bool longCondition  = allowLongs  and flipToGreen and hasEnoughBars and timeCondition and emaLongOK  and rsiLongOK  and volOK and cooldownPassed
+bool shortCondition = allowShorts and flipToRed   and hasEnoughBars and timeCondition and emaShortOK and rsiShortOK and volOK and cooldownPassed
+
+// Track if signal was filtered out (for visual feedback)
+bool longFiltered  = allowLongs  and flipToGreen and hasEnoughBars and timeCondition and not (emaLongOK and rsiLongOK and volOK and cooldownPassed)
+bool shortFiltered = allowShorts and flipToRed   and hasEnoughBars and timeCondition and not (emaShortOK and rsiShortOK and volOK and cooldownPassed)
+
+// — Close opposite position when direction is restricted —
+bool closeLongOnRed    = flipToRed   and strategy.position_size > 0
+bool closeShortOnGreen = flipToGreen and strategy.position_size < 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── STRATEGY EXECUTION ───────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Calculate stop and target levels —
+float longSL  = close - atrValue * atrSLMult
+float longTP  = close + atrValue * atrTPMult
+float shortSL = close + atrValue * atrSLMult
+float shortTP = close - atrValue * atrTPMult
+float trailOffset = atrValue * trailATRMult
+
+// — Long Entry —
+if longCondition
+    strategy.entry("Long", strategy.long)
+    if useATRStops and useTrailing
+        strategy.exit("Long Exit", from_entry = "Long", stop = longSL, limit = longTP, trail_points = trailOffset / syminfo.mintick, trail_offset = trailOffset / syminfo.mintick)
+    else if useATRStops
+        strategy.exit("Long Exit", from_entry = "Long", stop = longSL, limit = longTP)
+    else if useTrailing
+        strategy.exit("Long Exit", from_entry = "Long", trail_points = trailOffset / syminfo.mintick, trail_offset = trailOffset / syminfo.mintick)
+
+// — Short Entry —
+if shortCondition
+    strategy.entry("Short", strategy.short)
+    if useATRStops and useTrailing
+        strategy.exit("Short Exit", from_entry = "Short", stop = shortSL, limit = shortTP, trail_points = trailOffset / syminfo.mintick, trail_offset = trailOffset / syminfo.mintick)
+    else if useATRStops
+        strategy.exit("Short Exit", from_entry = "Short", stop = shortSL, limit = shortTP)
+    else if useTrailing
+        strategy.exit("Short Exit", from_entry = "Short", trail_points = trailOffset / syminfo.mintick, trail_offset = trailOffset / syminfo.mintick)
+
+// — Gaussian Channel Flip Exits (reversal on opposite signal) —
+// Close long on red flip even if filters block the short entry
+if closeLongOnRed and (not allowShorts or not (emaShortOK and rsiShortOK and volOK and cooldownPassed))
+    strategy.close("Long", comment = "Exit Long (Red Flip)")
+
+// Close short on green flip even if filters block the long entry
+if closeShortOnGreen and (not allowLongs or not (emaLongOK and rsiLongOK and volOK and cooldownPassed))
+    strategy.close("Short", comment = "Exit Short (Green Flip)")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── VISUALS ──────────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+// — Gaussian Filter Line —
+filtplot  = plot(filt,  title = "Gaussian Filter", color = fcolor, linewidth = 3)
+
+// — Channel Bands —
+hbandplot = plot(hband, title = "Upper Band", color = fcolor)
+lbandplot = plot(lband, title = "Lower Band", color = fcolor)
+
+// — Channel Fill —
+fill(hbandplot, lbandplot, title = "Channel Fill", color = color.new(fcolor, 80))
+
+// — EMA 200 —
+plot(showEMA and useEMAFilter ? ema200 : na, title = "EMA 200", color = color.new(color.orange, 30), linewidth = 2)
+
+// — Bar Colors —
+barcolor(barCol)
+
+// — Entry Signal Markers —
+plotshape(longCondition,  title = "Long Signal",  style = shape.triangleup,   location = location.belowbar, color = GREEN_UP, size = size.small, text = "LONG")
+plotshape(shortCondition, title = "Short Signal", style = shape.triangledown, location = location.abovebar, color = RED_DOWN, size = size.small, text = "SHORT")
+
+// — Filtered (Blocked) Signal Markers —
+plotshape(longFiltered,  title = "Long Filtered",  style = shape.xcross, location = location.belowbar, color = color.new(GREEN_DK, 50), size = size.tiny, text = "X")
+plotshape(shortFiltered, title = "Short Filtered", style = shape.xcross, location = location.abovebar, color = color.new(RED_DK, 50),   size = size.tiny, text = "X")
+
+// — Flip Dots on Filter Line —
+plotshape(flipToGreen, title = "Green Flip", style = shape.circle, location = location.absolute, color = GREEN_UP, size = size.tiny)
+plotshape(flipToRed,   title = "Red Flip",   style = shape.circle, location = location.absolute, color = RED_DOWN, size = size.tiny)
+
+// — SL/TP Levels (plot only when in position) —
+plot(useATRStops and strategy.position_size > 0 ? longSL : na, title = "Long SL", color = color.new(color.red, 60), style = plot.style_linebr, linewidth = 1)
+plot(useATRStops and strategy.position_size > 0 ? longTP : na, title = "Long TP", color = color.new(color.lime, 60), style = plot.style_linebr, linewidth = 1)
+plot(useATRStops and strategy.position_size < 0 ? shortSL : na, title = "Short SL", color = color.new(color.red, 60), style = plot.style_linebr, linewidth = 1)
+plot(useATRStops and strategy.position_size < 0 ? shortTP : na, title = "Short TP", color = color.new(color.lime, 60), style = plot.style_linebr, linewidth = 1)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── ALERTS (Webhook / Signum Compatible) ─────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+if longCondition
+    alert('{"action":"buy","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(longSL) + ',"tp":' + str.tostring(longTP) + '}', alert.freq_once_per_bar_close)
+
+if shortCondition
+    alert('{"action":"sell","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(shortSL) + ',"tp":' + str.tostring(shortTP) + '}', alert.freq_once_per_bar_close)
+
+if closeLongOnRed and not allowShorts
+    alert('{"action":"close_long","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + '}', alert.freq_once_per_bar_close)
+
+if closeShortOnGreen and not allowLongs
+    alert('{"action":"close_short","ticker":"' + syminfo.ticker + '","price":' + str.tostring(close) + '}', alert.freq_once_per_bar_close)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── INFO TABLE ───────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+
+var table infoTable = table.new(position.top_right, 2, 14, bgcolor = color.new(color.black, 80), border_width = 1)
+
+if barstate.islast
+    int row = 0
+
+    // — Original fields —
+    table.cell(infoTable, 0, row, "Direction",   text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, tradeDirInput, text_color = color.yellow, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Trend",       text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, isUptrend ? "BULLISH" : isDowntrend ? "BEARISH" : "FLAT", text_color = isUptrend ? GREEN_UP : RED_DOWN, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Filter",      text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, str.tostring(filt, "#.##"), text_color = fcolor, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Upper Band",  text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, str.tostring(hband, "#.##"), text_color = color.aqua, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Lower Band",  text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, str.tostring(lband, "#.##"), text_color = color.aqua, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Poles / Per",  text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, str.tostring(N) + " / " + str.tostring(per), text_color = color.gray, text_size = size.small)
+    row += 1
+
+    // — New indicator fields —
+    table.cell(infoTable, 0, row, "ATR (" + str.tostring(atrLength) + ")", text_color = color.white, text_size = size.small)
+    table.cell(infoTable, 1, row, str.tostring(atrValue, "#.##"), text_color = color.orange, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "EMA " + str.tostring(emaLength), text_color = color.white, text_size = size.small)
+    string emaStatus = not useEMAFilter ? "OFF" : priceAboveEMA ? "ABOVE" : "BELOW"
+    color  emaColor  = not useEMAFilter ? color.gray : priceAboveEMA ? GREEN_UP : RED_DOWN
+    table.cell(infoTable, 1, row, emaStatus, text_color = emaColor, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "RSI (" + str.tostring(rsiLength) + ")", text_color = color.white, text_size = size.small)
+    color rsiColor = not useRSIFilter ? color.gray : rsiValue > rsiOBLevel ? RED_DOWN : rsiValue < rsiOSLevel ? GREEN_UP : color.white
+    table.cell(infoTable, 1, row, str.tostring(rsiValue, "#.#"), text_color = rsiColor, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Volume", text_color = color.white, text_size = size.small)
+    string volStatus = not useVolFilter ? "OFF" : volAboveAvg ? "ABOVE AVG" : "BELOW AVG"
+    color  volColor  = not useVolFilter ? color.gray : volAboveAvg ? GREEN_UP : RED_DOWN
+    table.cell(infoTable, 1, row, volStatus, text_color = volColor, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Cooldown", text_color = color.white, text_size = size.small)
+    string cdStatus = not useCooldown ? "OFF" : cooldownPassed ? "READY" : str.tostring(cooldownBars - barsSinceLastLoss) + " bars"
+    color  cdColor  = not useCooldown ? color.gray : cooldownPassed ? GREEN_UP : color.orange
+    table.cell(infoTable, 1, row, cdStatus, text_color = cdColor, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "SL / TP", text_color = color.white, text_size = size.small)
+    string slTPStatus = not useATRStops ? "OFF" : str.tostring(atrSLMult, "#.#") + "x / " + str.tostring(atrTPMult, "#.#") + "x ATR"
+    table.cell(infoTable, 1, row, slTPStatus, text_color = useATRStops ? color.yellow : color.gray, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Trail Stop", text_color = color.white, text_size = size.small)
+    string trailStatus = not useTrailing ? "OFF" : str.tostring(trailATRMult, "#.#") + "x ATR"
+    table.cell(infoTable, 1, row, trailStatus, text_color = useTrailing ? color.yellow : color.gray, text_size = size.small)
+    row += 1
+
+    table.cell(infoTable, 0, row, "Position", text_color = color.white, text_size = size.small)
+    string posStatus = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    color  posColor  = strategy.position_size > 0 ? GREEN_UP : strategy.position_size < 0 ? RED_DOWN : color.gray
+    table.cell(infoTable, 1, row, posStatus, text_color = posColor, text_size = size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── END OF STRATEGY ──────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════════

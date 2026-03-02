@@ -1,0 +1,761 @@
+//@version=6
+// ══════════════════════════════════════════════════════════════════════════════════
+//  ML BEAST MODE: KNN + ADAPTIVE ENSEMBLE + SELF-LEARNING RISK MANAGEMENT
+//  ──────────────────────────────────────────────────────────────────────────────
+//  3 Machine Learning Engines:
+//    1. KNN Pattern Classification  — finds similar historical moments, predicts outcome
+//    2. Adaptive Weighted Ensemble   — 6 indicators with self-adjusting weights
+//    3. Self-Learning Risk Manager   — Kelly sizing, adaptive SL/TP, regime detection
+//
+//  Anti-Repainting:
+//    ✅ All signals use [1] (previous confirmed bar)
+//    ✅ barstate.isconfirmed gate on all entries
+//    ✅ No request.security() calls
+//    ✅ calc_on_every_tick=false, process_orders_on_close=false
+//    ✅ Stop/TP/position size frozen at entry with var variables
+//    ✅ KNN features computed from [1]-based series
+//    ✅ Trailing stop uses close[1] and atrVal[1]
+//
+//  Universal: Works on Crypto, Forex, Stocks, Indices
+// ══════════════════════════════════════════════════════════════════════════════════
+
+strategy("ML Beast Mode: KNN + Adaptive Ensemble",
+     shorttitle="ML Beast",
+     overlay=true,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     initial_capital=10000,
+     commission_type=strategy.commission.percent,
+     commission_value=0.075,
+     slippage=2,
+     process_orders_on_close=false,
+     calc_on_every_tick=false,
+     max_bars_back=500,
+     pyramiding=0)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// --- KNN Engine ---
+knn_lookback     = input.int(200, "KNN Lookback Window", minval=50, maxval=400, tooltip="How many historical bars to scan for similar patterns. Higher = more data but slower.", group="🧠 KNN Engine")
+knn_k            = input.int(8, "K Nearest Neighbors", minval=3, maxval=20, tooltip="Number of most similar historical moments to consider.", group="🧠 KNN Engine")
+knn_forecast     = input.int(10, "Forecast Bars Ahead", minval=3, maxval=30, tooltip="How many bars ahead to check what happened after similar patterns.", group="🧠 KNN Engine")
+knn_weight       = input.float(0.5, "KNN Weight in Final Signal", minval=0.0, maxval=1.0, step=0.05, tooltip="Balance between KNN (pattern) and Ensemble (indicators). 0.5 = equal.", group="🧠 KNN Engine")
+ml_threshold     = input.float(0.3, "ML Signal Entry Threshold", minval=0.1, maxval=0.8, step=0.05, tooltip="How strong the combined ML signal must be to trigger entry. Higher = fewer but stronger signals.", group="🧠 KNN Engine")
+
+// --- Ensemble Adaptation ---
+ens_learn_rate   = input.float(0.1, "Ensemble Learning Rate", minval=0.01, maxval=0.5, step=0.01, tooltip="How fast indicator weights adapt. Higher = faster learning, more reactive.", group="⚖️ Ensemble")
+ens_min_weight   = input.float(0.05, "Minimum Indicator Weight", minval=0.01, maxval=0.15, step=0.01, tooltip="Floor weight so no indicator is completely ignored.", group="⚖️ Ensemble")
+ens_eval_delay   = input.int(5, "Evaluation Delay (bars)", minval=2, maxval=20, tooltip="How many bars to wait before evaluating if a signal was correct.", group="⚖️ Ensemble")
+
+// --- Feature Indicators ---
+rsi_len          = input.int(14, "RSI Length", minval=5, maxval=30, group="📊 Feature Indicators")
+macd_fast        = input.int(12, "MACD Fast", minval=5, maxval=30, group="📊 Feature Indicators")
+macd_slow        = input.int(26, "MACD Slow", minval=15, maxval=50, group="📊 Feature Indicators")
+macd_sig         = input.int(9, "MACD Signal", minval=3, maxval=20, group="📊 Feature Indicators")
+ema_len          = input.int(50, "EMA Length", minval=10, maxval=200, group="📊 Feature Indicators")
+bb_len           = input.int(20, "Bollinger Bands Length", minval=10, maxval=50, group="📊 Feature Indicators")
+bb_mult          = input.float(2.0, "Bollinger Bands Multiplier", minval=1.0, maxval=4.0, step=0.1, group="📊 Feature Indicators")
+mom_len          = input.int(10, "Momentum Length", minval=5, maxval=30, group="📊 Feature Indicators")
+vol_sma_len      = input.int(20, "Volume SMA Length", minval=10, maxval=50, group="📊 Feature Indicators")
+
+// --- Volatility Regime ---
+vol_atr_fast     = input.int(14, "Regime ATR Fast", minval=5, maxval=30, group="🌡️ Volatility Regime")
+vol_atr_slow     = input.int(50, "Regime ATR Slow", minval=30, maxval=100, group="🌡️ Volatility Regime")
+vol_high_thresh  = input.float(1.3, "High Volatility Threshold", minval=1.1, maxval=2.0, step=0.05, group="🌡️ Volatility Regime")
+vol_low_thresh   = input.float(0.7, "Low Volatility Threshold", minval=0.3, maxval=0.95, step=0.05, group="🌡️ Volatility Regime")
+
+// --- Risk Management ---
+atr_len          = input.int(14, "Risk ATR Length", minval=5, maxval=30, group="🛡️ Risk Management")
+sl_atr_mult      = input.float(1.5, "Stop Loss ATR Multiplier", minval=0.5, maxval=5.0, step=0.1, group="🛡️ Risk Management")
+tp1_rr           = input.float(1.5, "Take Profit 1 R:R", minval=0.5, maxval=5.0, step=0.1, group="🛡️ Risk Management")
+tp2_rr           = input.float(2.5, "Take Profit 2 R:R", minval=1.0, maxval=8.0, step=0.1, group="🛡️ Risk Management")
+tp3_rr           = input.float(4.0, "Take Profit 3 R:R", minval=2.0, maxval=12.0, step=0.1, group="🛡️ Risk Management")
+tp1_pct          = input.float(30, "TP1 Exit %", minval=10, maxval=50, group="🛡️ Risk Management")
+tp2_pct          = input.float(30, "TP2 Exit %", minval=10, maxval=50, group="🛡️ Risk Management")
+useTrailStop     = input.bool(true, "Trailing Stop after TP1", group="🛡️ Risk Management")
+trail_atr_mult   = input.float(2.0, "Trailing Stop ATR Mult", minval=0.5, maxval=5.0, step=0.1, group="🛡️ Risk Management")
+
+// --- Self-Learning ---
+rm_window        = input.int(100, "Trade History Window", minval=10, maxval=300, tooltip="Rolling window of trades for performance statistics.", group="🤖 Self-Learning")
+rm_kelly_frac    = input.float(0.25, "Kelly Fraction (conservative)", minval=0.05, maxval=0.5, step=0.05, tooltip="Fraction of full Kelly to use. 0.25 = quarter Kelly (conservative).", group="🤖 Self-Learning")
+rm_max_risk      = input.float(5.0, "Max Position Size %", minval=1.0, maxval=100.0, step=1.0, group="🤖 Self-Learning")
+rm_min_risk      = input.float(1.0, "Min Position Size %", minval=0.5, maxval=10.0, step=0.5, group="🤖 Self-Learning")
+
+// --- Filters ---
+cooldownBars     = input.int(5, "Cooldown Bars After Trade", minval=1, maxval=30, group="⏰ Filters")
+useSessFilter    = input.bool(false, "Use Session Filter", group="⏰ Filters")
+sessStart        = input.int(930, "Session Start (HHMM)", group="⏰ Filters")
+sessEnd          = input.int(1600, "Session End (HHMM)", group="⏰ Filters")
+
+// --- Visuals ---
+showTable        = input.bool(true, "Show ML Dashboard", group="🎨 Visuals")
+showSignals      = input.bool(true, "Show Entry Signals", group="🎨 Visuals")
+showLevels       = input.bool(true, "Show SL/TP Levels", group="🎨 Visuals")
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// RAW INDICATOR CALCULATIONS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+rsiVal           = ta.rsi(close, rsi_len)
+[macdLine, sigLine, histLine] = ta.macd(close, macd_fast, macd_slow, macd_sig)
+atrVal           = ta.atr(atr_len)
+emaVal           = ta.ema(close, ema_len)
+[bbUpper, bbMiddle, bbLower] = ta.bb(close, bb_len, bb_mult)
+momVal           = ta.mom(close, mom_len)
+volSma           = ta.sma(volume, vol_sma_len)
+
+// Anti-repaint: confirmed bar references
+rsi_1            = rsiVal[1]
+macdLine_1       = macdLine[1]
+sigLine_1        = sigLine[1]
+hist_1           = histLine[1]
+atr_1            = atrVal[1]
+ema_1            = emaVal[1]
+bbUpper_1        = bbUpper[1]
+bbMiddle_1       = bbMiddle[1]
+bbLower_1        = bbLower[1]
+mom_1            = momVal[1]
+vol_1            = volume[1]
+volSma_1         = volSma[1]
+close_1          = close[1]
+high_1           = high[1]
+low_1            = low[1]
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// FEATURE EXTRACTION (8 normalized features, all from confirmed bars)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// These are computed as series so they can be indexed with [i] in the KNN loop
+// Each feature is normalized to approximately [0, 1] range
+
+// f1: RSI normalized (already 0-100, divide by 100)
+feat1 = rsiVal[1] / 100.0
+
+// f2: MACD histogram / ATR (scale-independent momentum)
+feat2 = histLine[1] / math.max(atrVal[1], syminfo.mintick)
+feat2 := math.max(math.min(feat2, 3.0), -3.0) / 6.0 + 0.5  // Map [-3,3] -> [0,1]
+
+// f3: ATR ratio (current vs slow average — volatility state)
+atr_slow_sma = ta.sma(atrVal, vol_atr_slow)
+feat3 = atrVal[1] / math.max(atr_slow_sma[1], syminfo.mintick)
+feat3 := math.max(math.min(feat3, 2.5), 0.0) / 2.5  // Map [0,2.5] -> [0,1]
+
+// f4: Volume ratio (current vs SMA)
+feat4 = volume[1] / math.max(volSma[1], 1.0)
+feat4 := math.max(math.min(feat4, 3.0), 0.0) / 3.0  // Map [0,3] -> [0,1]
+
+// f5: Price distance from EMA / ATR (trend position)
+feat5 = (close[1] - emaVal[1]) / math.max(atrVal[1], syminfo.mintick)
+feat5 := math.max(math.min(feat5, 3.0), -3.0) / 6.0 + 0.5  // Map [-3,3] -> [0,1]
+
+// f6: Bollinger %B (position within bands)
+bb_range = bbUpper[1] - bbLower[1]
+feat6 = bb_range > 0 ? (close[1] - bbLower[1]) / bb_range : 0.5
+
+// f7: Momentum normalized by ATR * length
+feat7 = momVal[1] / math.max(atrVal[1] * mom_len, syminfo.mintick)
+feat7 := math.max(math.min(feat7, 2.0), -2.0) / 4.0 + 0.5  // Map [-2,2] -> [0,1]
+
+// f8: Candle body position (where close is within the bar's range)
+bar_range = high[1] - low[1]
+feat8 = bar_range > 0 ? (close[1] - low[1]) / bar_range : 0.5
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENGINE 1: KNN CLASSIFICATION
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// Arrays to store K nearest neighbors
+var float[] knn_dist = array.new_float(0)
+var float[] knn_out  = array.new_float(0)
+
+// KNN outputs
+var float knn_bull_prob = 0.5
+var float knn_avg_ret   = 0.0
+
+// Only run KNN when we have enough data and bar is confirmed
+if barstate.isconfirmed and bar_index > knn_lookback + knn_forecast + 60
+
+    // Clear arrays
+    array.clear(knn_dist)
+    array.clear(knn_out)
+
+    // Current feature vector (already the [1] confirmed bar)
+    float cf1 = feat1
+    float cf2 = feat2
+    float cf3 = feat3
+    float cf4 = feat4
+    float cf5 = feat5
+    float cf6 = feat6
+    float cf7 = feat7
+    float cf8 = feat8
+
+    // Scan historical bars: skip recent knn_forecast bars (outcome unknown)
+    // i = bars ago from the feature series (which already uses [1])
+    // So feat1[i] = rsiVal[1+i] / 100 = value from i+1 bars ago total
+    // Outcome: close changed from close[1+i] to close[1+i-knn_forecast]
+    for i = (knn_forecast + 1) to math.min(knn_lookback, 399)
+
+        // Historical feature vector
+        float hf1 = feat1[i]
+        float hf2 = feat2[i]
+        float hf3 = feat3[i]
+        float hf4 = feat4[i]
+        float hf5 = feat5[i]
+        float hf6 = feat6[i]
+        float hf7 = feat7[i]
+        float hf8 = feat8[i]
+
+        // Skip if any feature is NaN (warmup period)
+        if not na(hf1) and not na(hf2) and not na(hf3) and not na(hf4) and not na(hf5) and not na(hf6) and not na(hf7) and not na(hf8)
+
+            // Euclidean distance
+            float dist = math.sqrt(
+                 math.pow(cf1 - hf1, 2) +
+                 math.pow(cf2 - hf2, 2) +
+                 math.pow(cf3 - hf3, 2) +
+                 math.pow(cf4 - hf4, 2) +
+                 math.pow(cf5 - hf5, 2) +
+                 math.pow(cf6 - hf6, 2) +
+                 math.pow(cf7 - hf7, 2) +
+                 math.pow(cf8 - hf8, 2))
+
+            // Outcome: what happened knn_forecast bars after this historical bar
+            // close[1+i] was the price then, close[1+i-knn_forecast] was the price knn_forecast bars later
+            float price_then  = close[1 + i]
+            float price_after = close[1 + i - knn_forecast]
+            float outcome = na(price_then) or na(price_after) or price_then == 0 ? na : (price_after - price_then) / price_then
+
+            if not na(outcome)
+                if array.size(knn_dist) < knn_k
+                    // Room to add
+                    array.push(knn_dist, dist)
+                    array.push(knn_out, outcome)
+                else
+                    // Find the farthest neighbor in current top-K
+                    int max_idx = 0
+                    float max_d = array.get(knn_dist, 0)
+                    for j = 1 to knn_k - 1
+                        float dj = array.get(knn_dist, j)
+                        if dj > max_d
+                            max_d := dj
+                            max_idx := j
+                    // Replace if current is closer
+                    if dist < max_d
+                        array.set(knn_dist, max_idx, dist)
+                        array.set(knn_out, max_idx, outcome)
+
+    // Compute KNN prediction
+    float bull_count = 0.0
+    float ret_sum    = 0.0
+    int   n_neighbors = array.size(knn_out)
+
+    if n_neighbors > 0
+        for j = 0 to n_neighbors - 1
+            float ov = array.get(knn_out, j)
+            ret_sum += ov
+            if ov > 0
+                bull_count += 1.0
+
+        knn_bull_prob := bull_count / n_neighbors
+        knn_avg_ret   := ret_sum / n_neighbors
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENGINE 2: ADAPTIVE WEIGHTED ENSEMBLE (6 sub-indicators)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// --- Sub-indicator signals (all using [1] confirmed bar) ---
+
+// S1: RSI Momentum
+s1_bull = rsi_1 > 50 and rsi_1 < 80
+s1_bear = rsi_1 < 50 and rsi_1 > 20
+float sig1 = s1_bull ? 1.0 : s1_bear ? -1.0 : 0.0
+
+// S2: MACD Cross + Histogram acceleration
+s2_bull = macdLine_1 > sigLine_1 and hist_1 > histLine[2]
+s2_bear = macdLine_1 < sigLine_1 and hist_1 < histLine[2]
+float sig2 = s2_bull ? 1.0 : s2_bear ? -1.0 : 0.0
+
+// S3: EMA Trend
+s3_bull = close_1 > ema_1
+s3_bear = close_1 < ema_1
+float sig3 = s3_bull ? 1.0 : s3_bear ? -1.0 : 0.0
+
+// S4: Bollinger Band Position
+s4_bull = close_1 > bbMiddle_1 and close_1 < bbUpper_1
+s4_bear = close_1 < bbMiddle_1 and close_1 > bbLower_1
+float sig4 = s4_bull ? 1.0 : s4_bear ? -1.0 : 0.0
+
+// S5: Momentum Direction + Acceleration
+s5_bull = mom_1 > 0 and mom_1 > momVal[2]
+s5_bear = mom_1 < 0 and mom_1 < momVal[2]
+float sig5 = s5_bull ? 1.0 : s5_bear ? -1.0 : 0.0
+
+// S6: Volume Confirmation (high volume + price direction)
+vol_spike = vol_1 > volSma_1 * 1.2
+s6_bull = vol_spike and close_1 > close[2]
+s6_bear = vol_spike and close_1 < close[2]
+float sig6 = s6_bull ? 1.0 : s6_bear ? -1.0 : 0.0
+
+// --- Adaptive Weight System ---
+
+// Persistent weights (start equal: 1/6 ≈ 0.167)
+var float w1 = 1.0/6, var float w2 = 1.0/6, var float w3 = 1.0/6
+var float w4 = 1.0/6, var float w5 = 1.0/6, var float w6 = 1.0/6
+
+// Persistent accuracy (start neutral: 0.5)
+var float acc1 = 0.5, var float acc2 = 0.5, var float acc3 = 0.5
+var float acc4 = 0.5, var float acc5 = 0.5, var float acc6 = 0.5
+
+// --- Weight Adaptation: check if signals from ens_eval_delay bars ago were correct ---
+if barstate.isconfirmed and bar_index > ens_eval_delay + 10
+    // Actual price move over the evaluation period
+    float actual_move = close[1] - close[1 + ens_eval_delay]
+    bool actual_bull = actual_move > 0
+
+    // What each indicator signaled ens_eval_delay bars ago
+    bool s1_was_bull = rsiVal[1 + ens_eval_delay] > 50
+    bool s2_was_bull = macdLine[1 + ens_eval_delay] > sigLine[1 + ens_eval_delay]
+    bool s3_was_bull = close[1 + ens_eval_delay] > emaVal[1 + ens_eval_delay]
+    bool s4_was_bull = close[1 + ens_eval_delay] > bbMiddle[1 + ens_eval_delay]
+    bool s5_was_bull = momVal[1 + ens_eval_delay] > 0
+    bool s6_was_bull = volume[1 + ens_eval_delay] > volSma[1 + ens_eval_delay] and close[1 + ens_eval_delay] > close[2 + ens_eval_delay]
+
+    // Was each correct?
+    bool c1 = (s1_was_bull and actual_bull) or (not s1_was_bull and not actual_bull)
+    bool c2 = (s2_was_bull and actual_bull) or (not s2_was_bull and not actual_bull)
+    bool c3 = (s3_was_bull and actual_bull) or (not s3_was_bull and not actual_bull)
+    bool c4 = (s4_was_bull and actual_bull) or (not s4_was_bull and not actual_bull)
+    bool c5 = (s5_was_bull and actual_bull) or (not s5_was_bull and not actual_bull)
+    bool c6 = (s6_was_bull and actual_bull) or (not s6_was_bull and not actual_bull)
+
+    // Update accuracy with exponential moving average
+    float lr = ens_learn_rate
+    acc1 := acc1 * (1.0 - lr) + (c1 ? 1.0 : 0.0) * lr
+    acc2 := acc2 * (1.0 - lr) + (c2 ? 1.0 : 0.0) * lr
+    acc3 := acc3 * (1.0 - lr) + (c3 ? 1.0 : 0.0) * lr
+    acc4 := acc4 * (1.0 - lr) + (c4 ? 1.0 : 0.0) * lr
+    acc5 := acc5 * (1.0 - lr) + (c5 ? 1.0 : 0.0) * lr
+    acc6 := acc6 * (1.0 - lr) + (c6 ? 1.0 : 0.0) * lr
+
+    // Update weights proportional to accuracy (softmax-like normalization)
+    float acc_sum = math.max(acc1 + acc2 + acc3 + acc4 + acc5 + acc6, 0.001)
+    w1 := math.max(acc1 / acc_sum, ens_min_weight)
+    w2 := math.max(acc2 / acc_sum, ens_min_weight)
+    w3 := math.max(acc3 / acc_sum, ens_min_weight)
+    w4 := math.max(acc4 / acc_sum, ens_min_weight)
+    w5 := math.max(acc5 / acc_sum, ens_min_weight)
+    w6 := math.max(acc6 / acc_sum, ens_min_weight)
+
+    // Re-normalize after applying floor
+    float w_sum = w1 + w2 + w3 + w4 + w5 + w6
+    w1 := w1 / w_sum
+    w2 := w2 / w_sum
+    w3 := w3 / w_sum
+    w4 := w4 / w_sum
+    w5 := w5 / w_sum
+    w6 := w6 / w_sum
+
+// --- Weighted Ensemble Score ---
+float ensemble_score = sig1*w1 + sig2*w2 + sig3*w3 + sig4*w4 + sig5*w5 + sig6*w6
+// Range: -1.0 (max bearish) to +1.0 (max bullish)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// COMBINED ML SIGNAL (KNN + Ensemble)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// Normalize KNN to [-1, 1]: prob 0.5 -> 0.0, prob 1.0 -> 1.0, prob 0.0 -> -1.0
+float knn_signal = (knn_bull_prob - 0.5) * 2.0
+
+// Weighted combination
+float ens_weight = 1.0 - knn_weight
+float ml_signal  = knn_signal * knn_weight + ensemble_score * ens_weight
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// VOLATILITY REGIME DETECTION
+// ══════════════════════════════════════════════════════════════════════════════════
+
+float atr_fast_v = ta.atr(vol_atr_fast)[1]
+float atr_slow_v = ta.atr(vol_atr_slow)[1]
+float vol_ratio  = atr_fast_v / math.max(atr_slow_v, syminfo.mintick)
+
+// Regime: 0=LOW, 1=MEDIUM, 2=HIGH
+int regime       = vol_ratio > vol_high_thresh ? 2 : vol_ratio < vol_low_thresh ? 0 : 1
+
+// Regime adjustments
+float regime_sl_mult = regime == 0 ? sl_atr_mult * 0.75 : regime == 2 ? sl_atr_mult * 1.5 : sl_atr_mult
+float regime_tp_mult = regime == 0 ? 1.2 : regime == 2 ? 0.8 : 1.0
+
+// Regime threshold adjustment: harder to enter in high vol (wider threshold)
+float regime_thresh_adj = regime == 0 ? -0.05 : regime == 2 ? 0.05 : 0.0
+float adj_bull_thresh   = ml_threshold + regime_thresh_adj
+float adj_bear_thresh   = -ml_threshold - regime_thresh_adj
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENGINE 3: SELF-LEARNING RISK MANAGEMENT
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// --- Trade Result Tracking ---
+var float[] trade_results = array.new_float(0)
+
+// Detect trade close
+bool trade_just_closed = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+var float last_equity_at_entry = 0.0
+
+if strategy.position_size != 0 and strategy.position_size[1] == 0
+    // Just entered a trade — snapshot equity
+    last_equity_at_entry := strategy.equity
+
+if trade_just_closed and last_equity_at_entry > 0
+    float trade_pnl_pct = ((strategy.equity - last_equity_at_entry) / last_equity_at_entry) * 100.0
+    array.push(trade_results, trade_pnl_pct)
+    if array.size(trade_results) > rm_window
+        array.shift(trade_results)
+
+// --- Rolling Statistics ---
+var float rolling_win_rate = 0.5
+var float rolling_avg_win  = 1.0
+var float rolling_avg_loss = 1.0
+var float rolling_expectancy = 0.0
+
+if array.size(trade_results) > 5
+    int   wc = 0
+    int   lc = 0
+    float tw = 0.0
+    float tl = 0.0
+
+    for i = 0 to array.size(trade_results) - 1
+        float r = array.get(trade_results, i)
+        if r > 0
+            wc += 1
+            tw += r
+        else
+            lc += 1
+            tl += math.abs(r)
+
+    int total_trades = wc + lc
+    rolling_win_rate  := total_trades > 0 ? wc / float(total_trades) : 0.5
+    rolling_avg_win   := wc > 0 ? tw / wc : 1.0
+    rolling_avg_loss  := lc > 0 ? tl / lc : 1.0
+    rolling_expectancy := (rolling_win_rate * rolling_avg_win) - ((1.0 - rolling_win_rate) * rolling_avg_loss)
+
+// --- Kelly Criterion Position Sizing ---
+float R_ratio = rolling_avg_loss > 0.001 ? rolling_avg_win / rolling_avg_loss : 1.0
+float kelly_raw = rolling_win_rate - (1.0 - rolling_win_rate) / math.max(R_ratio, 0.01)
+float kelly_size = math.max(math.min(kelly_raw * rm_kelly_frac * 100.0, rm_max_risk), rm_min_risk)
+
+// --- Consecutive Win/Loss Tracking ---
+var int consec_wins   = 0
+var int consec_losses = 0
+
+if trade_just_closed and array.size(trade_results) > 0
+    float last_r = array.get(trade_results, array.size(trade_results) - 1)
+    if last_r > 0
+        consec_wins  += 1
+        consec_losses := 0
+    else
+        consec_losses += 1
+        consec_wins   := 0
+
+// Drawdown protection: reduce position after consecutive losses
+float consec_adj = consec_losses >= 5 ? 0.5 : consec_losses >= 3 ? 0.75 : 1.0
+
+// --- Adaptive SL/TP based on performance ---
+var float adaptive_sl_adj = 1.0
+var float adaptive_tp_adj = 1.0
+
+if array.size(trade_results) > 10
+    if R_ratio > 2.5
+        adaptive_sl_adj := 1.0
+        adaptive_tp_adj := 1.0
+    else if R_ratio > 1.5
+        adaptive_sl_adj := 0.9
+        adaptive_tp_adj := 1.1
+    else
+        adaptive_sl_adj := 0.75
+        adaptive_tp_adj := 1.3
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// FINAL PARAMETERS (combining regime + learning + Kelly)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+float final_size     = kelly_size * consec_adj
+final_size          := math.max(math.min(final_size, rm_max_risk), rm_min_risk)
+
+float final_sl_mult  = regime_sl_mult * adaptive_sl_adj
+float final_tp1_rr   = tp1_rr * regime_tp_mult * adaptive_tp_adj
+float final_tp2_rr   = tp2_rr * regime_tp_mult * adaptive_tp_adj
+float final_tp3_rr   = tp3_rr * regime_tp_mult * adaptive_tp_adj
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// FILTERS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+inSession = true
+if useSessFilter
+    curTime = hour * 100 + minute
+    inSession := curTime >= sessStart and curTime <= sessEnd
+
+barsSinceExit = ta.barssince(strategy.position_size == 0 and strategy.position_size[1] != 0)
+cooldownOk    = barsSinceExit > cooldownBars or na(barsSinceExit)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENTRY CONDITIONS (NON-REPAINTING: barstate.isconfirmed gate)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+longCondition  = ml_signal > adj_bull_thresh and inSession and cooldownOk and barstate.isconfirmed
+shortCondition = ml_signal < adj_bear_thresh and inSession and cooldownOk and barstate.isconfirmed
+
+// Frozen risk values (set once at entry, never recalculated)
+var float frozen_sl   = na
+var float frozen_tp1  = na
+var float frozen_tp2  = na
+var float frozen_tp3  = na
+var float frozen_risk = na
+var bool  tp1_hit     = false
+var bool  tp2_hit     = false
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ENTRY EXECUTION
+// ══════════════════════════════════════════════════════════════════════════════════
+
+if longCondition and strategy.position_size == 0
+    frozen_risk := atr_1 * final_sl_mult
+    frozen_sl   := close - frozen_risk
+    frozen_tp1  := close + frozen_risk * final_tp1_rr
+    frozen_tp2  := close + frozen_risk * final_tp2_rr
+    frozen_tp3  := close + frozen_risk * final_tp3_rr
+    tp1_hit     := false
+    tp2_hit     := false
+
+    strategy.entry("Long", strategy.long, qty=final_size)
+
+    if showSignals
+        label.new(bar_index, low, "▲ ML LONG\nKNN: " + str.tostring(knn_bull_prob * 100, "#") + "%\nSig: " + str.tostring(ml_signal, "#.##"),
+             style=label.style_label_up, color=color.new(#00C853, 10), textcolor=color.white, size=size.small)
+
+if shortCondition and strategy.position_size == 0
+    frozen_risk := atr_1 * final_sl_mult
+    frozen_sl   := close + frozen_risk
+    frozen_tp1  := close - frozen_risk * final_tp1_rr
+    frozen_tp2  := close - frozen_risk * final_tp2_rr
+    frozen_tp3  := close - frozen_risk * final_tp3_rr
+    tp1_hit     := false
+    tp2_hit     := false
+
+    strategy.entry("Short", strategy.short, qty=final_size)
+
+    if showSignals
+        label.new(bar_index, high, "▼ ML SHORT\nKNN: " + str.tostring((1.0 - knn_bull_prob) * 100, "#") + "%\nSig: " + str.tostring(ml_signal, "#.##"),
+             style=label.style_label_down, color=color.new(#FF1744, 10), textcolor=color.white, size=size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// EXIT MANAGEMENT (Multi-Level TP + Trailing Stop)
+// ══════════════════════════════════════════════════════════════════════════════════
+
+// --- Long Exits ---
+if strategy.position_size > 0
+    if not tp1_hit
+        strategy.exit("Long TP1/SL", "Long", stop=frozen_sl, limit=frozen_tp1, qty_percent=tp1_pct)
+
+    if tp1_hit and not tp2_hit
+        float trail_sl = frozen_sl
+        if useTrailStop
+            trail_sl := math.max(frozen_sl, close[1] - atrVal[1] * trail_atr_mult)
+        strategy.exit("Long TP2/Trail", "Long", stop=trail_sl, limit=frozen_tp2, qty_percent=tp2_pct)
+
+    if tp2_hit
+        float trail_sl2 = frozen_sl
+        if useTrailStop
+            trail_sl2 := math.max(frozen_sl, close[1] - atrVal[1] * trail_atr_mult)
+        strategy.exit("Long TP3/Trail", "Long", stop=trail_sl2, limit=frozen_tp3)
+
+    if not tp1_hit and close[1] >= frozen_tp1 and barstate.isconfirmed
+        tp1_hit := true
+    if tp1_hit and not tp2_hit and close[1] >= frozen_tp2 and barstate.isconfirmed
+        tp2_hit := true
+
+// --- Short Exits ---
+if strategy.position_size < 0
+    if not tp1_hit
+        strategy.exit("Short TP1/SL", "Short", stop=frozen_sl, limit=frozen_tp1, qty_percent=tp1_pct)
+
+    if tp1_hit and not tp2_hit
+        float trail_sl_s = frozen_sl
+        if useTrailStop
+            trail_sl_s := math.min(frozen_sl, close[1] + atrVal[1] * trail_atr_mult)
+        strategy.exit("Short TP2/Trail", "Short", stop=trail_sl_s, limit=frozen_tp2, qty_percent=tp2_pct)
+
+    if tp2_hit
+        float trail_sl2_s = frozen_sl
+        if useTrailStop
+            trail_sl2_s := math.min(frozen_sl, close[1] + atrVal[1] * trail_atr_mult)
+        strategy.exit("Short TP3/Trail", "Short", stop=trail_sl2_s, limit=frozen_tp3)
+
+    if not tp1_hit and close[1] <= frozen_tp1 and barstate.isconfirmed
+        tp1_hit := true
+    if tp1_hit and not tp2_hit and close[1] <= frozen_tp2 and barstate.isconfirmed
+        tp2_hit := true
+
+// --- Opposite Signal Exit ---
+if strategy.position_size > 0 and ml_signal < adj_bear_thresh and barstate.isconfirmed
+    strategy.close("Long", comment="ML Flip Short")
+
+if strategy.position_size < 0 and ml_signal > adj_bull_thresh and barstate.isconfirmed
+    strategy.close("Short", comment="ML Flip Long")
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// VISUAL: SL/TP LEVELS + REGIME BACKGROUND
+// ══════════════════════════════════════════════════════════════════════════════════
+
+plot(showLevels and strategy.position_size != 0 ? frozen_sl : na, "Stop Loss", color=color.new(color.red, 30), linewidth=1, style=plot.style_linebr)
+plot(showLevels and strategy.position_size != 0 and not tp1_hit ? frozen_tp1 : na, "TP1", color=color.new(color.green, 50), linewidth=1, style=plot.style_linebr)
+plot(showLevels and strategy.position_size != 0 and not tp2_hit ? frozen_tp2 : na, "TP2", color=color.new(color.green, 30), linewidth=1, style=plot.style_linebr)
+plot(showLevels and strategy.position_size != 0 ? frozen_tp3 : na, "TP3", color=color.new(color.green, 10), linewidth=1, style=plot.style_linebr)
+
+// EMA overlay
+plot(emaVal, "EMA", color=color.new(color.orange, 40), linewidth=2)
+
+// Regime background
+regimeColor = regime == 2 ? color.new(color.red, 95) : regime == 0 ? color.new(color.blue, 95) : na
+bgcolor(regimeColor, title="Volatility Regime")
+
+// ML signal strength background
+mlBg = ml_signal > adj_bull_thresh ? color.new(#00C853, 92) : ml_signal < adj_bear_thresh ? color.new(#FF1744, 92) : na
+bgcolor(mlBg, title="ML Signal Strength")
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// DASHBOARD TABLE
+// ══════════════════════════════════════════════════════════════════════════════════
+
+if showTable and barstate.islast
+    var table dash = table.new(position.top_right, 4, 18, bgcolor=color.new(#0d1117, 10), border_width=1, border_color=color.new(#30363d, 60))
+
+    // --- Header ---
+    table.cell(dash, 0, 0, "🧠 ML BEAST MODE", text_color=#58a6ff, text_size=size.tiny, bgcolor=color.new(#161b22, 10))
+    table.cell(dash, 1, 0, "", bgcolor=color.new(#161b22, 10))
+    table.cell(dash, 2, 0, "", bgcolor=color.new(#161b22, 10))
+    table.cell(dash, 3, 0, "", bgcolor=color.new(#161b22, 10))
+
+    // --- KNN Section ---
+    table.cell(dash, 0, 1, "KNN PROB", text_color=color.gray, text_size=size.tiny)
+    knnStr = str.tostring(knn_bull_prob * 100, "#.#") + "% Bull"
+    knnClr = knn_bull_prob > 0.6 ? color.green : knn_bull_prob < 0.4 ? color.red : color.gray
+    table.cell(dash, 1, 1, knnStr, text_color=knnClr, text_size=size.tiny)
+    table.cell(dash, 2, 1, "AVG RET", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 1, str.tostring(knn_avg_ret * 100, "#.##") + "%", text_color=knn_avg_ret > 0 ? color.green : color.red, text_size=size.tiny)
+
+    // --- Combined Signal ---
+    table.cell(dash, 0, 2, "ML SIGNAL", text_color=color.gray, text_size=size.tiny)
+    sigClr = ml_signal > adj_bull_thresh ? color.green : ml_signal < adj_bear_thresh ? color.red : color.gray
+    sigStr = str.tostring(ml_signal, "#.###")
+    table.cell(dash, 1, 2, sigStr, text_color=sigClr, text_size=size.tiny)
+    table.cell(dash, 2, 2, "ENSEMBLE", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 2, str.tostring(ensemble_score, "#.###"), text_color=ensemble_score > 0 ? color.green : color.red, text_size=size.tiny)
+
+    // --- Separator ---
+    table.cell(dash, 0, 3, "─── WEIGHTS ───", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 1, 3, "SIGNAL", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 2, 3, "WEIGHT", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 3, 3, "ACCURACY", text_color=#30363d, text_size=size.tiny)
+
+    // --- Indicator Weights (rows 4-9) ---
+    avgW = 1.0 / 6.0
+
+    // S1: RSI
+    table.cell(dash, 0, 4, "RSI", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 4, sig1 > 0 ? "BULL" : sig1 < 0 ? "BEAR" : "—", text_color=sig1 > 0 ? color.green : sig1 < 0 ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 4, str.tostring(w1 * 100, "#.#") + "%", text_color=w1 > avgW * 1.2 ? #3fb950 : w1 < avgW * 0.8 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 4, str.tostring(acc1 * 100, "#.#") + "%", text_color=acc1 > 0.55 ? #3fb950 : acc1 < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+
+    // S2: MACD
+    table.cell(dash, 0, 5, "MACD", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 5, sig2 > 0 ? "BULL" : sig2 < 0 ? "BEAR" : "—", text_color=sig2 > 0 ? color.green : sig2 < 0 ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 5, str.tostring(w2 * 100, "#.#") + "%", text_color=w2 > avgW * 1.2 ? #3fb950 : w2 < avgW * 0.8 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 5, str.tostring(acc2 * 100, "#.#") + "%", text_color=acc2 > 0.55 ? #3fb950 : acc2 < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+
+    // S3: EMA
+    table.cell(dash, 0, 6, "EMA", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 6, sig3 > 0 ? "BULL" : sig3 < 0 ? "BEAR" : "—", text_color=sig3 > 0 ? color.green : sig3 < 0 ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 6, str.tostring(w3 * 100, "#.#") + "%", text_color=w3 > avgW * 1.2 ? #3fb950 : w3 < avgW * 0.8 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 6, str.tostring(acc3 * 100, "#.#") + "%", text_color=acc3 > 0.55 ? #3fb950 : acc3 < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+
+    // S4: Bollinger
+    table.cell(dash, 0, 7, "BB", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 7, sig4 > 0 ? "BULL" : sig4 < 0 ? "BEAR" : "—", text_color=sig4 > 0 ? color.green : sig4 < 0 ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 7, str.tostring(w4 * 100, "#.#") + "%", text_color=w4 > avgW * 1.2 ? #3fb950 : w4 < avgW * 0.8 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 7, str.tostring(acc4 * 100, "#.#") + "%", text_color=acc4 > 0.55 ? #3fb950 : acc4 < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+
+    // S5: Momentum
+    table.cell(dash, 0, 8, "MOM", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 8, sig5 > 0 ? "BULL" : sig5 < 0 ? "BEAR" : "—", text_color=sig5 > 0 ? color.green : sig5 < 0 ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 8, str.tostring(w5 * 100, "#.#") + "%", text_color=w5 > avgW * 1.2 ? #3fb950 : w5 < avgW * 0.8 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 8, str.tostring(acc5 * 100, "#.#") + "%", text_color=acc5 > 0.55 ? #3fb950 : acc5 < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+
+    // S6: Volume
+    table.cell(dash, 0, 9, "VOL", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 9, sig6 > 0 ? "BULL" : sig6 < 0 ? "BEAR" : "—", text_color=sig6 > 0 ? color.green : sig6 < 0 ? color.red : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 9, str.tostring(w6 * 100, "#.#") + "%", text_color=w6 > avgW * 1.2 ? #3fb950 : w6 < avgW * 0.8 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 9, str.tostring(acc6 * 100, "#.#") + "%", text_color=acc6 > 0.55 ? #3fb950 : acc6 < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+
+    // --- Separator ---
+    table.cell(dash, 0, 10, "─── REGIME ────", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 1, 10, "", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 2, 10, "", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 3, 10, "", text_color=#30363d, text_size=size.tiny)
+
+    // --- Volatility Regime ---
+    table.cell(dash, 0, 11, "REGIME", text_color=color.gray, text_size=size.tiny)
+    regStr = regime == 2 ? "HIGH VOL" : regime == 0 ? "LOW VOL" : "MEDIUM"
+    regClr = regime == 2 ? #f85149 : regime == 0 ? #58a6ff : color.gray
+    table.cell(dash, 1, 11, regStr, text_color=regClr, text_size=size.tiny)
+    table.cell(dash, 2, 11, "ATR Ratio", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 11, str.tostring(vol_ratio, "#.##"), text_color=regClr, text_size=size.tiny)
+
+    // --- Separator ---
+    table.cell(dash, 0, 12, "─── LEARNING ──", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 1, 12, "", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 2, 12, "", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 3, 12, "", text_color=#30363d, text_size=size.tiny)
+
+    // --- Self-Learning Stats ---
+    table.cell(dash, 0, 13, "WIN RATE", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 13, str.tostring(rolling_win_rate * 100, "#.#") + "%", text_color=rolling_win_rate > 0.55 ? #3fb950 : rolling_win_rate < 0.45 ? #f85149 : color.gray, text_size=size.tiny)
+    table.cell(dash, 2, 13, "R:R", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 13, str.tostring(R_ratio, "#.##"), text_color=R_ratio > 1.5 ? #3fb950 : R_ratio < 1.0 ? #f85149 : color.gray, text_size=size.tiny)
+
+    table.cell(dash, 0, 14, "KELLY SIZE", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 1, 14, str.tostring(final_size, "#.#") + "%", text_color=#58a6ff, text_size=size.tiny)
+    table.cell(dash, 2, 14, "EXPECT", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 14, str.tostring(rolling_expectancy, "#.##") + "%", text_color=rolling_expectancy > 0 ? #3fb950 : #f85149, text_size=size.tiny)
+
+    table.cell(dash, 0, 15, "STREAK", text_color=color.gray, text_size=size.tiny)
+    streakStr = consec_wins > 0 ? "W" + str.tostring(consec_wins) : consec_losses > 0 ? "L" + str.tostring(consec_losses) : "—"
+    streakClr = consec_wins > 0 ? #3fb950 : consec_losses >= 3 ? #f85149 : color.gray
+    table.cell(dash, 1, 15, streakStr, text_color=streakClr, text_size=size.tiny)
+    table.cell(dash, 2, 15, "TRADES", text_color=color.gray, text_size=size.tiny)
+    table.cell(dash, 3, 15, str.tostring(array.size(trade_results)), text_color=color.gray, text_size=size.tiny)
+
+    // --- Separator ---
+    table.cell(dash, 0, 16, "─── STATUS ────", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 1, 16, "", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 2, 16, "", text_color=#30363d, text_size=size.tiny)
+    table.cell(dash, 3, 16, "", text_color=#30363d, text_size=size.tiny)
+
+    // --- Position ---
+    table.cell(dash, 0, 17, "POSITION", text_color=color.gray, text_size=size.tiny)
+    posStr = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    posClr = strategy.position_size > 0 ? #3fb950 : strategy.position_size < 0 ? #f85149 : color.gray
+    table.cell(dash, 1, 17, posStr, text_color=posClr, text_size=size.tiny)
+    table.cell(dash, 2, 17, "PnL", text_color=color.gray, text_size=size.tiny)
+    pnlStr = strategy.position_size != 0 ? str.tostring(strategy.openprofit, "#.##") : "—"
+    table.cell(dash, 3, 17, pnlStr, text_color=strategy.openprofit > 0 ? #3fb950 : strategy.openprofit < 0 ? #f85149 : color.gray, text_size=size.tiny)
+
+// ══════════════════════════════════════════════════════════════════════════════════
+// ALERTS
+// ══════════════════════════════════════════════════════════════════════════════════
+
+alertcondition(longCondition and strategy.position_size == 0, "ML Beast Long", "🟢 ML LONG: {{ticker}} | Price: {{close}}")
+alertcondition(shortCondition and strategy.position_size == 0, "ML Beast Short", "🔴 ML SHORT: {{ticker}} | Price: {{close}}")

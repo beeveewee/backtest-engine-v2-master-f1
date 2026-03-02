@@ -1,0 +1,118 @@
+//@version=6
+strategy("RSI(2) Mean Reversion [Connors]",
+     overlay=true,
+     initial_capital=100,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.045,
+     slippage=3,
+     pyramiding=0,
+     margin_long=0,
+     margin_short=0,
+     calc_on_order_fills=false)
+
+// ============================================================
+// INPUTS
+// ============================================================
+
+// RSI Signal
+rsiPeriod       = input.int(2, "RSI Period", minval=1, maxval=14, group="RSI Signal")
+rsiLongThresh   = input.int(10, "Long Entry (RSI <)", minval=1, maxval=50, group="RSI Signal")
+rsiShortThresh  = input.int(90, "Short Entry (RSI >)", minval=50, maxval=99, group="RSI Signal")
+
+// Trend & Exit
+trendSmaPeriod  = input.int(200, "Trend SMA Period", minval=10, group="Trend & Exit")
+exitSmaPeriod   = input.int(5, "Exit SMA Period", minval=2, group="Trend & Exit")
+
+// Risk Management
+useAtrStop      = input.bool(true, "ATR Stop Loss", group="Risk Management")
+atrPeriod       = input.int(14, "ATR Period", minval=2, group="Risk Management")
+atrStopMult     = input.float(3.0, "ATR Stop Multiplier", minval=0.5, step=0.5, group="Risk Management")
+
+// Direction
+enableLongs     = input.bool(true, "Enable Longs", group="Direction")
+enableShorts    = input.bool(true, "Enable Shorts", group="Direction")
+
+// ============================================================
+// INDICATORS
+// ============================================================
+
+rsiVal      = ta.rsi(close, rsiPeriod)
+trendSma    = ta.sma(close, trendSmaPeriod)
+exitSma     = ta.sma(close, exitSmaPeriod)
+atrVal      = ta.atr(atrPeriod)
+
+// ============================================================
+// CONDITIONS
+// ============================================================
+
+// Trend direction
+aboveTrend = close > trendSma
+belowTrend = close < trendSma
+
+// Entry signals
+longEntry  = enableLongs  and aboveTrend and rsiVal < rsiLongThresh
+shortEntry = enableShorts and belowTrend and rsiVal > rsiShortThresh
+
+// Exit signals
+longExit   = close > exitSma
+shortExit  = close < exitSma
+
+// ============================================================
+// STRATEGY EXECUTION
+// ============================================================
+
+// Exit first
+if strategy.position_size > 0 and longExit
+    strategy.close("Long", comment="SMA Exit")
+
+if strategy.position_size < 0 and shortExit
+    strategy.close("Short", comment="SMA Exit")
+
+// Entries (only when flat)
+if longEntry and strategy.position_size == 0
+    strategy.entry("Long", strategy.long)
+    if useAtrStop
+        stopPrice = close - atrStopMult * atrVal
+        strategy.exit("Long SL", "Long", stop=stopPrice)
+
+if shortEntry and strategy.position_size == 0
+    strategy.entry("Short", strategy.short)
+    if useAtrStop
+        stopPrice = close + atrStopMult * atrVal
+        strategy.exit("Short SL", "Short", stop=stopPrice)
+
+// ============================================================
+// PLOTS
+// ============================================================
+
+plot(trendSma, "Trend SMA", color=color.new(color.orange, 0), linewidth=2)
+plot(exitSma, "Exit SMA", color=color.new(color.aqua, 0), linewidth=1)
+
+// Background color for trend
+bgcolor(aboveTrend ? color.new(color.green, 95) : belowTrend ? color.new(color.red, 95) : na)
+
+// ============================================================
+// INFO TABLE
+// ============================================================
+
+var table infoTable = table.new(position.top_right, 2, 8, bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, "RSI(2) Mean Reversion", text_color=color.lime, text_size=size.small)
+    table.cell(infoTable, 1, 0, "", text_size=size.small)
+    table.cell(infoTable, 0, 1, "RSI Period", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 1, str.tostring(rsiPeriod), text_color=color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 2, "Long < / Short >", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 2, str.tostring(rsiLongThresh) + " / " + str.tostring(rsiShortThresh), text_color=color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 3, "Trend SMA", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 3, str.tostring(trendSmaPeriod), text_color=color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 4, "Exit SMA", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 4, str.tostring(exitSmaPeriod), text_color=color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 5, "ATR Stop", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 5, useAtrStop ? str.tostring(atrStopMult) + "x" : "OFF", text_color=useAtrStop ? color.lime : color.red, text_size=size.tiny)
+    table.cell(infoTable, 0, 6, "RSI Now", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 6, str.tostring(math.round(rsiVal, 1)), text_color=rsiVal < rsiLongThresh ? color.lime : rsiVal > rsiShortThresh ? color.red : color.white, text_size=size.tiny)
+    table.cell(infoTable, 0, 7, "Trend", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 7, aboveTrend ? "BULL" : "BEAR", text_color=aboveTrend ? color.lime : color.red, text_size=size.tiny)
